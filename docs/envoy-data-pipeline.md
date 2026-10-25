@@ -636,7 +636,7 @@ Les lignes `*/kwhLifetime` ne sont **jamais publiees comme champ MQTT**: ce sont
 | Champ | Origine / Calcul | Description |
 |---|---|---|
 | `to_grid/wNow` | `abs(conso_net/wNow)` si negatif, sinon `0` | Puissance exportee instantanee (W) |
-| `to_grid/wNow_binary` | `1` si `conso_net/wNow < 0` (export), sinon `0` | Indicateur binaire "en export" a l'instant T (avant v0.2.10: inverse, 1 en import) |
+| `to_grid/wNow_binary` | `1` si `conso_net/wNow < 0` (export), sinon `0` | Indicateur binaire "en export" a l'instant T (avant v0.3.1: inverse, 1 en import) |
 | `from_grid/wNow` | `conso_net/wNow` si positif, sinon `0` | Puissance tiree du reseau (W) |
 | `to_grid/whLifetime` | Index export du point reseau (`actEnergyRcvd` du CT, ou `export_index_field` - baseline) | Energie exportee cumulee (Wh) |
 | `eco/wNow` | `prod/wNow + conso_net/wNow` si ce dernier est negatif, sinon `prod/wNow` | Puissance autoconsommee (W) |
