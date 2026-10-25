@@ -153,6 +153,16 @@ export function loadConfig() {
     generalMeterExportIndexField:
       String(cfg?.sensors?.general_meter?.export_index_field ?? "produced_energy").trim() || "produced_energy",
     generalMeterIndexUnit: String(cfg?.sensors?.general_meter?.index_unit ?? "kwh").trim().toLowerCase(),
+    // Garde de fraicheur (voir mqttService.isGeneralMeterStale): topic de
+    // disponibilité optionnel (LWT ESPHome, availability Zigbee2MQTT) et âge
+    // maximal du dernier message avant de considérer le capteur perimé.
+    generalMeterAvailabilityTopic: String(cfg?.sensors?.general_meter?.availability_topic ?? "").trim() || undefined,
+    generalMeterPayloadAvailable: String(cfg?.sensors?.general_meter?.payload_available ?? "online").trim(),
+    generalMeterPayloadNotAvailable: String(cfg?.sensors?.general_meter?.payload_not_available ?? "offline").trim(),
+    generalMeterMaxAgeMs: (() => {
+      const n = Number(cfg?.sensors?.general_meter?.max_age_s);
+      return (Number.isFinite(n) && n > 0 ? n : 30) * 1000;
+    })(),
     // Baseline fixe, relevée une fois pour toutes à l'installation physique du
     // capteur (index brut du compteur au moment de la pose) — jamais recapturée
     // ni mise à jour par le code ensuite.

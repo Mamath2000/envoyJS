@@ -314,5 +314,23 @@
     "value_template": "{{ value }}",
     "payload_on": "ON",
     "payload_off": "OFF"
+  },
+  "health/general_meter_problem": {
+    "name": "General Meter Problem",
+    "platform": "binary_sensor",
+    "device_class": "problem",
+    "icon": "mdi:meter-electric-outline",
+    "entity_category": "diagnostic",
+    "value_template": "{{ value }}",
+    "payload_on": "ON",
+    "payload_off": "OFF"
+  },
+  "health/general_meter_last_seen_ts": {
+    "name": "General Meter Last Seen",
+    "platform": "sensor",
+    "device_class": "timestamp",
+    "icon": "mdi:meter-electric-outline",
+    "entity_category": "diagnostic",
+    "value_template": "{{ as_datetime(value) }}"
   }
 }

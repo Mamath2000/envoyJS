@@ -1,6 +1,7 @@
 import { Agent, fetch } from "undici";
 import { isoNowSeconds } from "./utils.js";
 import { createLogger } from "./logger.js";
+import { ENVOY_NET_EXPORT_WH_KEY, ENVOY_NET_IMPORT_WH_KEY } from "./envoyDerivedFields.js";
 
 const ENLIGHTEN_LOGIN_URL = "https://enlighten.enphaseenergy.com/login/login.json";
 const ENTREZ_TOKEN_URL = "https://entrez.enphaseenergy.com/tokens";
@@ -445,16 +446,17 @@ export class EnvoyApi {
   }
 
   processMetersNetConsumptionData(metersData) {
-    // Lecture brute du TOR net-consumption Envoy: conso_net/wNow, voltage et
-    // current sont ensuite ecrases par deriveEnvoyFields() avec les valeurs du
-    // capteur general des qu'il en fournit (voir envoyDerivedFields.js) — ce
-    // TOR reste aveugle au tableau ext, contrairement au capteur general.
-    // actEnergyDlvd/actEnergyRcvd (import/export du point de vue du reseau) ne
-    // sont plus mappes: import/grid (export) viennent directement des deux
-    // index (import/export) du capteur general, sans correction a appliquer.
+    // Lecture brute du CT net-consumption Envoy: source par defaut du point
+    // reseau (voir envoyDerivedFields.js). actEnergyDlvd/actEnergyRcvd sont
+    // definis du point de vue du reseau (import/export, voir doc 3.5) et
+    // mappes sur des champs internes, consommes puis retires par
+    // deriveEnvoyFields(). Si un capteur general est configure, tous ces
+    // champs sont ignores au profit des siens.
     const renameMapping = {
       instantaneousDemand: "conso_net/wNow",
       current: "conso_net/current",
+      actEnergyDlvd: ENVOY_NET_IMPORT_WH_KEY,
+      actEnergyRcvd: ENVOY_NET_EXPORT_WH_KEY,
     };
 
     const processed = {};

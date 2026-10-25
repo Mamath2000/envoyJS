@@ -1,6 +1,6 @@
 ---
 title: Pipeline de donnees Envoy
-description: Recuperation des donnees Envoy, calculs internes, integration tableau electrique deporte, mode haute frequence.
+description: Recuperation des donnees Envoy, calculs internes, capteur general optionnel, mode haute frequence.
 sidebar_position: 10
 ---
 
@@ -11,7 +11,7 @@ Ce document decrit le flux complet de donnees dans ce projet:
 - authentification Enphase
 - appels HTTP a la passerelle Envoy
 - normalisation et calculs
-- integration du tableau electrique deporte via MQTT
+- capteur general externe optionnel (MQTT), en remplacement du CT net-consumption
 - publication MQTT en mode normal et mode haute frequence
 
 ## 1. Vue d ensemble
@@ -26,20 +26,21 @@ flowchart TD
 	A[Config YAML] --> B[EnvoyApi]
 	B --> C[Endpoints Envoy]
 	C --> D[getAllEnvoyData: normalisation interne brute]
-	D --> E[deriveEnvoyFields: calcul champs derives + correction tableau]
+	D --> E[deriveEnvoyFields: point reseau + champs derives]
 	E --> F[Calcul valeurs journalieres]
 	F --> G[Publish MQTT data]
-	C --> D2[getRawData: 4 champs wNow uniquement]
-	D2 --> H2[applyTableauElecOnRawData: correction dupliquee]
-	H2 --> H[Publish MQTT raw]
-	I[Topic tableau externe] --> E
-	I --> H2
-	J[Fichier state tableau] <--> E
+	C --> D2[getRawData: champs wNow uniquement]
+	D2 --> H[publishRawLoop: Publish MQTT raw]
+	I[Capteur general optionnel: topic + LWT] --> E
+	I --> H
 ```
 
-Depuis la refonte, `EnvoyApi.getAllEnvoyData()` ne fait plus que la normalisation brute (renommage de champs, aucun calcul croise). Tous les champs derives (grid, eco, courant, lifetimes corriges) sont calcules en un seul passage par `deriveEnvoyFields()` (src/envoyDerivedFields.js), que le tableau elec soit actif ou non (avec une correction nulle par defaut).
+`EnvoyApi.getAllEnvoyData()` ne fait que la normalisation brute (renommage de champs, aucun calcul croise). Tous les champs derives (to_grid, from_grid, eco, conso_all, conso_net) sont calcules en un seul passage par `deriveEnvoyFields()` (src/envoyDerivedFields.js), a partir d'un **point reseau** unique (voir 6):
 
-**Attention, chemin separe pour le raw**: la boucle raw n'utilise ni `getAllEnvoyData()` ni `deriveEnvoyFields()`. Elle appelle `EnvoyApi.getRawData()` (src/envoyApi.js:365), une methode distincte qui ne recupere que 4 champs (`conso_all_wNow`, `conso_net_wNow`, `prod_wNow`, `timestamp`), puis `applyTableauElecOnRawData()` (src/mqttService.js:501), qui **duplique** — dans son propre code, separement — la meme correction `+= signedPowerW` que `deriveEnvoyFields()` applique de son cote pour le flux complet. Les deux chemins arrivent au meme resultat pour les champs wNow communs, mais via deux implementations distinctes a maintenir en parallele.
+- **par defaut**: le CT `net-consumption` de l'Envoy — les deux sondes du boitier (production + net-consumption) suffisent a tout calculer;
+- **en option**: un capteur general externe (`sensors.general_meter`), qui remplace alors entierement ce CT.
+
+La boucle raw n'utilise ni `getAllEnvoyData()` ni `deriveEnvoyFields()`: elle appelle `EnvoyApi.getRawData()` puis applique dans `publishRawLoop()` la meme identite `conso_all = prod + net`, avec la meme source de point reseau (voir 7 et 8.3).
 
 ## 2. Authentification et securite
 
@@ -261,37 +262,46 @@ Reference code:
 
 ### 4.3 Sortie deriveEnvoyFields
 
-Fonction pure (src/envoyDerivedFields.js) qui prend l'objet brut de `getAllEnvoyData()` plus une correction optionnelle `{ signedPowerW, energyOffsetWh }` (nulle par defaut) et renvoie l'objet final publie, en un seul passage de calcul:
+Fonction pure (src/envoyDerivedFields.js) qui prend l'objet brut de `getAllEnvoyData()` plus les entrees du capteur general (`getExternalInputs()`, voir 6) et renvoie l'objet final publie, en un seul passage de calcul:
 
-- champs bruts recopies tels quels
-- conso_net/wNow / conso_all/wNow decales de `signedPowerW`
-- grid/wNow, grid/wNow_binary, eco/wNow calcules a partir du net corrige
-- conso_net/current recalcule via I = P / U
-- conso_net/whLifetime et conso_all/whLifetime decales de `energyOffsetWh`
-- grid/whLifetime et eco/whLifetime deduits par conservation d'energie — plus de clamp/monotonie a gerer ici, contrairement a l'ancienne approche basee sur le TOR (retiree, voir historique 6.3)
-- aucun champ `*_kwhLifetime` n'est produit: le kWh n'est jamais publie comme champ MQTT separe, voir 6.3 "Champs kWh"
+- champs bruts recopies tels quels (prod, `conso_all/rmsCurrent`, etc.);
+- point reseau resolu depuis la source active: puissance nette, courant, sens du flux, index import/export;
+- `to_grid`/`from_grid`/`eco`/`conso_all` (wNow) et `to_grid`/`eco`/`conso_all`/`conso_net` (whLifetime) calcules avec les memes formules quelle que soit la source (voir 5.1);
+- champs internes `_envoyNetImportWh` / `_envoyNetExportWh` (index du CT net-consumption) consommes puis retires, jamais publies;
+- capteur general configure mais perime: tous les champs du point reseau (`GRID_DERIVED_FIELDS`) sont retires, aucun repli sur le CT Envoy;
+- aucun champ `*_kwhLifetime` n'est produit (voir 6.4).
 
 Reference code:
 
-- src/envoyDerivedFields.js:6
+- src/envoyDerivedFields.js (deriveEnvoyFields, GRID_DERIVED_FIELDS)
 
 ## 5. Logique de calcul metier
 
 ### 5.1 Calculs derives de base
 
-A partir de la puissance nette corrigee (`correctedNetPowerW`, apres application de la correction tableau elec):
+A partir du point reseau (voir 6): puissance nette `net` (W, negative en export), index `import` et `export` (Wh), et de la production Envoy `prod`:
 
-- grid/wNow = abs(correctedNetPowerW) si correctedNetPowerW < 0 sinon 0
-- grid/wNow_binary = 1 si correctedNetPowerW > 0 sinon 0
-- eco/wNow = prodDemand + correctedNetPowerW si correctedNetPowerW < 0 sinon prodDemand
+| Champ | Formule |
+|---|---|
+| `conso_net/wNow` | `net` |
+| `to_grid/wNow` | `abs(net)` si `net < 0`, sinon `0` |
+| `from_grid/wNow` | `net` si `net > 0`, sinon `0` |
+| `to_grid/wNow_binary` | `1` si `net < 0` (export), sinon `0` |
+| `conso_net/energy_flow` | fourni par le capteur general, sinon `producing` si `net < 0`, `consuming` sinon |
+| `eco/wNow` | `prod + net` si `net < 0`, sinon `prod` |
+| `conso_all/wNow` | `prod + net` |
+| `to_grid/whLifetime` | `export` |
+| `eco/whLifetime` | `prod - export` (prod rebaselinee par `prod_baseline_wh` en mode capteur general) |
+| `conso_all/whLifetime` | `import + eco` |
+| `conso_net/whLifetime` | `import - export` |
 
-Ces trois champs restent bases sur le TOR. Le cumul lifetime (`grid/whLifetime`, `eco/whLifetime`), lui, est calcule par conservation d'energie — voir 6.4.
+Pas de clamp a 0 sur les `whLifetime` derives: seul le delta entre deux instants (`_today`/`_yesterday`) a un sens physique quand les index n'ont pas la meme origine (incident 2026-07-23).
 
-Ce calcul tourne desormais systematiquement dans `deriveEnvoyFields()`, tableau elec actif ou non (correction nulle dans ce dernier cas — voir 6.3).
+Mode Envoy seul sans index import/export (`actEnergyDlvd`/`actEnergyRcvd` absents du CT): `conso_net/whLifetime` et `conso_all/whLifetime` restent ceux des reports `/ivp/meters/reports/consumption` (`whDlvdCum`), `to_grid`/`eco` (whLifetime) ne sont pas produits.
 
 Reference code:
 
-- src/envoyDerivedFields.js:6
+- src/envoyDerivedFields.js
 
 ### 5.2 Valeurs journalieres
 
@@ -409,151 +419,102 @@ Reference code:
 
 Cette procedure manuelle exerce exactement le meme unique chemin de calcul qu'un rollover reel (plus de distinction "chemin de repli"/"chemin precis": `_00h` et `_00h_veille` sont toujours capturés en direct sur `currentData`, redemarrage ou pas) — elle est donc pleinement representative.
 
-## 6. Integration du tableau electrique deporte
+## 6. Point reseau et capteur general (optionnel)
 
-### 6.0 Topologie physique de l'installation
+### 6.0 Source par defaut: CT net-consumption de l'Envoy
 
-Points cles de cette topologie (voir aussi 6.3 et 9.4):
+Une installation Envoy S Metered standard a deux CT: `production` (sortie des panneaux) et `net-consumption` (entre le foyer et le reseau). Ce second CT fournit tout le point reseau: `instantaneousDemand` (puissance nette signee), `current`, `actEnergyDlvd` (import) et `actEnergyRcvd` (export) — voir 3.2 et 3.5. **Aucune configuration supplementaire n'est necessaire**: sans section `sensors.general_meter`, tous les champs de 5.1 sont calcules depuis ces deux CT.
 
-- Le sensor de **production** Envoy est place directement apres les panneaux: il mesure toute la production solaire, sans exception — fiable, jamais besoin de correction.
-- Le sensor **net-consumption** Envoy (TOR) est place entre la maison et le reseau: il voit tout ce que la maison importe/exporte, mais **pas** ce qui se passe sur le tableau ext (aveugle a cette branche, comme s'il n'existait pas).
-- Le **tableau ext** a son propre sensor (puissance + index cumule), place en amont de la borne de recharge voiture. Il peut consommer du solaire (branche sur le meme bus de production, avant le sensor net-consumption) aussi bien que du reseau, sans que ni le sensor de production ni le sensor net-consumption ne le voient directement. Il ne fait que consommer/importer, jamais exporter.
-- Consequence pratique: la consommation du tableau ext (`tableau_ext/whOffset`, alias `energyOffsetWh`) doit etre reintegree manuellement dans les calculs bases sur le TOR (conso, voir 6.3/9.4).
+### 6.1 Quand utiliser un capteur general
 
-Configuration:
+Seulement si le CT net-consumption ne voit pas tout le flux reseau. Exemple (installation vouille): un tableau deporte (borne de recharge) est alimente en aval du compteur mais hors du CT; le CT est aveugle a cette branche. Un capteur bidirectionnel place au point de livraison (aujourd'hui l'ESPHome `general`, JSY-MK-194G, qui publie le bilan canal maison + canal parking) voit alors l'integralite du flux.
 
-- sensors.tableau_elec.topic
-- sensors.tableau_elec.power_field
-- sensors.tableau_elec.index_field
-- sensors.tableau_elec.index_unit: kwh | wh | auto
-- sensors.tableau_elec.sign: 1 ou -1
-- sensors.tableau_elec.state_file
+Le capteur general **remplace entierement** le CT net-consumption: aucune valeur Envoy du point reseau n'est utilisee, ni en complement ni en repli — leurs index absolus et leur perimetre n'ont rien en commun.
 
-### 6.1 Format de payload accepte
+### 6.2 Configuration et payload
 
-Exemple type Zigbee2MQTT:
+```yaml
+sensors:
+  general_meter:
+    topic: "esphome/general/state"
+    power_field: "power"                 # W ; signe impose par energy_flow si present
+    voltage_field: "voltage"
+    current_field: "current"
+    energy_flow_field: "energy_flow"     # "producing"/"consuming" (optionnel)
+    import_index_field: "energy"
+    export_index_field: "produced_energy"
+    index_unit: "wh"                     # kwh | wh | auto
+    availability_topic: "esphome/general/LWT"
+    payload_available: "online"
+    payload_not_available: "offline"
+    max_age_s: 30
+    import_baseline_wh: 0
+    export_baseline_wh: 0
+    prod_baseline_wh: 0
+```
+
+Payload type (ESPHome `general`, 1 Hz):
 
 ```json
 {
-	"power": 7200,
-	"energy": 1345.231
+	"power": -412.3,
+	"energy_flow": "producing",
+	"voltage": 236.1,
+	"current": 1.746,
+	"energy": 1520,
+	"produced_energy": 830
 }
 ```
 
-Regles:
+Les champs sont lus par chemin (`a.b.c` accepte). Un champ index `null` est traite comme invalide, jamais comme `0` (piege `Number(null) === 0`, incident 2026-09-21/22).
 
-- power_field alimente la correction instantanee (W)
-- index_field alimente la correction energie (differentiel d index)
-- la premiere valeur d index est baseline, jamais ajoutee telle quelle
+### 6.3 Baselines
 
-### 6.2 Persistance entre redemarrages
+Index publie = brut - baseline (`import_baseline_wh`, `export_baseline_wh`). Les baselines sont des **constantes de configuration**, jamais capturees ni modifiees par le code; pas de persistance disque. `prod_baseline_wh` rebaseline `prod/whLifetime` pour `eco`/`conso_all` uniquement (le champ publie `prod/whLifetime` reste la valeur absolue Envoy).
 
-Le fichier state_file (par defaut data/tableau-elec-state.json) stocke:
+**Remplacement d'un capteur: baselines de continuite.** Rebaseliner « a zero » ferait reculer tous les `whLifetime` derives sous les references `_00h` persistees: `today` bloque a 0, snapshot minuit rejete a chaque cycle (« compteur qui recule », voir 5.2) et reset des capteurs `total_increasing` cote HA. On choisit donc, au meme instant `t0`:
 
-```json
-{
-	"version": 2,
-	"updatedAt": "2026-07-19T12:34:56.000Z",
-	"lastIndexWh": 1345231,
-	"energyFromIndexWh": 5420,
-	"pendingResetIndexWh": null,
-	"pendingResetLastSeenWh": null,
-	"pendingResetCount": 0
-}
-```
+- `import_baseline_wh = brut_import_nouveau(t0) - import_publie(t0)`
+- `export_baseline_wh = brut_export_nouveau(t0) - to_grid/whLifetime(t0)`
+- `prod_baseline_wh` inchange
 
-`lastIndexWh`/`energyFromIndexWh` sont la derniere valeur confirmee et l'offset cumule. Les trois champs `pendingReset*` portent l'etat de la fenetre de confirmation d'un eventuel reset/remplacement de capteur (voir 6.3) — ils sont non-nuls uniquement pendant qu'une baisse d'index est en cours de confirmation, et permettent de ne pas perdre cette confirmation partielle en cas de redemarrage du service au mauvais moment.
+avec `import_publie = conso_net/whLifetime + to_grid/whLifetime`. Les baselines peuvent etre negatives. Exemple de la bascule Zigbee → ESPHome du 2026-10-25 (#220): index ESPHome partis de 0, valeurs publiees figees a la bascule `conso_net/whLifetime = 2823210` et `to_grid/whLifetime = 114010`, d'ou `import_publie = 2937220`, `import_baseline_wh = -2937220`, `export_baseline_wh = -114010`.
 
-Mise a jour du fichier:
+Garde-fou monotone: tant que la baseline ne change pas, une lecture qui ferait baisser l'index est un glitch (capteur qui redemarre, payload corrompu) et est ignoree.
 
-- a la premiere baseline (immediat)
-- a chaque delta "normal" valide, mais throttlé a `EnvoyMqttService.TABLEAU_ELEC_SAVE_THROTTLE_MS` (1h par defaut) — voir note ci-dessous
-- a chaque lecture candidate/confirmee d'un reset, sans throttle (voir 6.3)
-- a l arret du service (`stop()`), sans throttle
+Tant qu'aucune lecture valide n'a ete recue depuis le demarrage, les index sont **indefinis** (jamais `0`): aucun `whLifetime` du point reseau n'est publie (correctif de l'incident 2026-10-25, ou des `0` retained etaient publies au redemarrage).
 
-#### Throttle des ecritures disque
+### 6.4 Garde de fraicheur
 
-`saveTableauElecStateToDisk(force = false)` ignore les appels non forcés survenant moins de `TABLEAU_ELEC_SAVE_THROTTLE_MS` apres la derniere ecriture reussie — utile si le capteur externe publie tres frequemment (plusieurs fois par seconde), pour eviter d'ecrire sur disque a chaque message. Ce throttle ne s'applique qu'a la progression "normale" de l'index (le cas le plus frequent); les baselines, transitions de detection de reset et l'arret du service forcent toujours l'ecriture (`force = true`).
+Le capteur general est **perime** si:
 
-Ce throttle est sans risque pour l'exactitude: `lastIndexWh` et `energyFromIndexWh` sont toujours ecrits ensemble comme une paire coherente. Si le service redemarre entre deux ecritures (crash, coupure), le prochain message recalcule un delta plus grand depuis le dernier point sauvegardé, ce qui redonne le meme total accumulé (propriete telescopique de la somme de deltas) — au pire, une confirmation de reset en cours (voir 6.3) redemarre a zero, ce qui est le comportement "safe by default" recherché.
+- le topic de disponibilite (`availability_topic`, optionnel) annonce `payload_not_available` — payload brut (LWT ESPHome) ou JSON `{"state": "offline"}` (Zigbee2MQTT);
+- ou aucun message exploitable n'a ete recu depuis le demarrage;
+- ou le dernier message date de plus de `max_age_s` (30 s par defaut).
 
-Reference code:
+Un message de donnees exploitable remet le capteur en ligne, meme si le LWT retained dit encore `offline`.
 
-- src/mqttService.js:154 (resolveTableauElecStateFilePath)
-- src/mqttService.js:212 (saveTableauElecStateToDisk)
-- src/mqttService.js:702 (updateTableauElecIndexOffset)
+Tant qu'il est perime:
 
-### 6.3 Corrections appliquees dans le code (detail)
+- boucle full: tous les champs du point reseau (5.1) sont retires — rien n'est republie, les messages retained precedents restent; les `_today` correspondants ne sont plus calcules; le topic JSON `conso_net` (8.4) n'est pas publie;
+- rollover minuit: les capteurs concernes restent en attente et sont retentes a chaque cycle jusqu'au retour du capteur (voir 5.2);
+- boucle raw: `conso_net_wNow`, `conso_all_wNow` et `conso_net_energy_flow` ne sont plus publies;
+- `health/general_meter_problem` passe a `ON` (binary_sensor HA `problem`, categorie diagnostic) et `health/general_meter_last_seen_ts` reste fige sur le dernier message (voir 9.7). Les transitions sont journalisees (`warn` / `info`).
 
-Le principe est bien celui que tu decris: le tableau deporte sert a corriger un ecart sur les donnees Envoy.
-
-Depuis la refonte, la correction n'est plus appliquee "apres coup" sur un objet deja calcule: `EnvoyMqttService.getExternalCorrections()` (src/mqttService.js:986) resout `{ signedPowerW, energyOffsetWh }` a partir de l'etat courant du tableau elec (0 si desactive), puis `deriveFullData()` (src/mqttService.js:1002) transmet cette correction a `deriveEnvoyFields()` en un seul appel — c'est cette meme fonction qui calcule aussi bien les champs de base (5.1) que les corrections, il n'y a plus de double calcul.
-
-Le code applique les corrections suivantes (dans src/envoyDerivedFields.js).
-
-Correction puissance instantanee (avec signe):
-
-- signedPowerW = tableau_elec_power * sign
-- conso_net/wNow = conso_net/wNow_envoy + signedPowerW
-- conso_all/wNow = conso_all/wNow_envoy + signedPowerW
-
-Puis recalcul de derivees instantanees:
-
-- grid/wNow
-- grid/wNow_binary
-- eco/wNow
-- conso_net/current (via I = P / U)
-
-Correction energie cumulative (Wh) via index differentiel uniquement — le kWh n'existe plus comme champ separe, voir "Champs kWh" plus bas:
-
-- energyOffsetWh = somme des deltas d index externe confirmes (jamais la valeur absolue)
-- conso_net/whLifetime = conso_net/whLifetime_envoy + energyOffsetWh
-- conso_all/whLifetime = conso_all/whLifetime_envoy + energyOffsetWh
+Ces deux champs de sante n'existent que si un capteur general est configure.
 
 #### Champs kWh: jamais publies, calcules a l'affichage cote Home Assistant
 
-`deriveEnvoyFields()` ne produit plus aucun champ `*_kwhLifetime`: seul le Wh est calcule/publie sur MQTT (`data/<champ>/whLifetime`). Le kWh n'est jamais qu'un `/1000` du Wh — le dupliquer comme second champ MQTT n'apportait rien et risquait de desynchroniser Wh/kWh si une seule des deux valeurs etait mise a jour.
-
-A la place, `src/device-def/sensors-def.json` declare des sensors HA "virtuels": une entree comme `prod/kwhLifetime` porte un `source_field: "prod/whLifetime"` et son propre `value_template: "{{ (value | float(default=0) / 1000) | round(3) }}"`. `publishHaAutodiscoveryDynamic()` (src/ha/discovery.js) resout ces definitions en s'abonnant au **topic Wh** (`source_field`) mais en publiant sa propre config de decouverte (nom, `unique_id`, `unit_of_measurement: kWh`, `value_template` /1000) — HA affiche donc un capteur kWh a jour en temps reel, sans qu'aucun octet supplementaire ne soit publie sur MQTT. Concerne: `prod`, `conso_net`, `conso_all`, `grid`, `eco` (tous les `*_kwhLifetime` de `sensors-def.json`, voir 9).
-
-#### Historique: pourquoi grid_eim/eco_eim (bases TOR) ont ete retires
-
-Jusqu'a une refonte recente, `grid_eim_whLifetime` (mappe depuis `actEnergyRcvd`, export) et `eco_eim_whLifetime` (= `prod - grid_eim`) etaient calcules a partir du TOR, avec une correction par soustraction de `energyOffsetWh`. Probleme: cette soustraction combinait deux **cumuls absolus** dont la relation dependait de l'instant precis ou chaque delta s'etait produit (le TOR exportait-il ou importait-il *au moment ou* le tableau ext consommait ?) — l'information etait perdue des qu'on raisonnait en cumuls plutot qu'en deltas au meme instant. Ca necessitait un clamp monotone couteux a maintenir (`previousGridEimWhLifetime`, seede a chaque cycle depuis `this.gridEimMonotonicWhLifetime`) pour empecher `grid_eim_whLifetime` de redescendre — et malgre ca, un bug de seeding depuis une reference `_00h` obsolete a deja cause un incident reel (2026-07-22).
-
-`grid`/`eco` (whLifetime) sont desormais derives par conservation d'energie — une identite lineaire toujours vraie, sans dependre de l'instant precis d'export/import, donc sans besoin de clamp. Consequence: `grid_eim`/`eco_eim` (whLifetime, kwhLifetime, today, yesterday) ont disparu; seules les puissances instantanees (`grid/wNow`, `grid/wNow_binary`, `eco/wNow`, 5.1) restent basees sur le TOR.
-
-`import_eim_whLifetime` (mappe depuis `actEnergyDlvd`, corrige `+= energyOffsetWh`) a ete retire pour la meme raison: verifie inutilise ailleurs dans le code (aucun calcul en aval ne le consommait, juste publie tel quel a HA) — supprime plutot que renomme.
-
-Reference code:
-
-- src/envoyDerivedFields.js
-- src/ha/discovery.js (sensors HA virtuels kWh via source_field)
-
-Impact sur les calculs journaliers:
-
-- conso_all/today, conso_net/today, grid/today et eco/today sont corriges,
-  car calcules depuis les lifetimes corriges (grid/eco via conso_all et prod, deja corriges).
+`deriveEnvoyFields()` ne produit aucun champ `*_kwhLifetime`: seul le Wh est publie sur MQTT. `src/device-def/sensors-def.json` declare des sensors HA "virtuels" (`source_field: "prod/whLifetime"` + `value_template` /1000): `publishHaAutodiscoveryDynamic()` (src/ha/discovery.js) les abonne au topic Wh avec leur propre config de decouverte (`unit_of_measurement: kWh`). Concerne `prod`, `conso_net`, `conso_all`, `to_grid`, `eco`.
 
 #### Autodiscovery Home Assistant
 
-`publishHaAutodiscoveryDynamic()` ignore silencieusement tout champ absent de `src/device-def/sensors-def.json` (voir 8). `tableau_ext/whOffset` y a ete ajoute — calcule/publie depuis un moment mais sans definition HA, donc jamais decouvert automatiquement. Il est declare en `state_class: measurement` (pas `total_increasing`): sa valeur peut decroitre indefiniment selon le `sign` configure (ex: sign=-1), ce que `total_increasing` interpreterait a tort comme des resets de compteur repetes.
+Les champs absents de `sensors-def.json` sont ignores. Avec un capteur general configure, les champs du point reseau et leurs `_today`/`_yesterday` sont declares a l'autodiscovery meme s'ils sont absents au moment de la publication (capteur pas encore lu ou perime au demarrage).
 
-#### Detection de reset/remplacement du capteur externe (protection anti-glitch)
+Reference code:
 
-Un payload MQTT glitché (`null` ou `0` ponctuel, ex: device Zigbee qui se reveille) est indiscernable, sur une seule lecture, d'un vrai remplacement de capteur (compteur qui repart de 0). `updateTableauElecIndexOffset()` n'applique donc jamais un reset sur une seule baisse d'index detectee (delta < -1 Wh par rapport a la derniere valeur confirmee):
-
-- 1ere lecture basse → candidat de reset, mis en attente (rien n'est committe, `energyFromIndexWh`/`lastIndexWh` inchanges).
-- Si la lecture suivante revient sur la trajectoire d'origine (delta normal par rapport a l'ancienne valeur confirmee) → le candidat est abandonne, c'etait un glitch isole.
-- Si au contraire les lectures suivantes continuent sur la nouvelle trajectoire basse (coherentes entre elles), le candidat est confirme apres `EnvoyMqttService.RESET_CONFIRMATIONS_REQUIRED` (3) lectures consecutives.
-- Une fois confirme, seul le delta depuis la toute premiere lecture candidate est ajoute a `energyFromIndexWh` — l'offset deja accumule par le capteur precedent est preserve integralement (aucune perte d'historique au remplacement physique du capteur).
-- Si les lectures candidates sont elles-memes incoherentes entre elles (rebaisse encore), la fenetre de confirmation redemarre a partir de la derniere valeur.
-
-References code:
-
-- src/envoyDerivedFields.js:6 (deriveEnvoyFields — toutes les formules ci-dessus)
-- src/mqttService.js:894 (updateTableauElecIndexOffset — detection/confirmation de reset)
-- src/mqttService.js:986 (getExternalCorrections — resolution de signedPowerW/energyOffsetWh)
-- src/mqttService.js:1002 (deriveFullData — appel unique + ajout de tableau_ext/wNow, tableau_ext/whOffset)
+- src/envoyDerivedFields.js (deriveEnvoyFields, GRID_DERIVED_FIELDS)
+- src/mqttService.js (parseGeneralMeterPayload, applyGeneralMeterReading, handleGeneralMeterAvailability, isGeneralMeterStale, getExternalInputs, publishHealth)
 
 ## 7. Mode haute frequence
 
@@ -567,13 +528,12 @@ Comportement:
 - boucle raw qui appelle getRawData
 - publication sur base/serial/raw/field
 - messages non retained
-- correction puissance tableau appliquee en temps reel
+- point reseau depuis la meme source que la boucle full (CT net-consumption, ou capteur general s'il est configure et frais — voir 6.4)
 - pas de recalcul journalier dans cette boucle
 
 Reference code:
 
-- src/mqttService.js:410 (publishRawLoop)
-- src/mqttService.js:439 (applyTableauElecOnRawData)
+- src/mqttService.js (publishRawLoop, publishGeneralMeterRawPower)
 
 ## 8. Topics MQTT publies
 
@@ -589,7 +549,7 @@ Reference code:
 - base/serial/data/*_yesterday (retained)
 - base/serial/data/last_midnight_check (retained, technique — dernier jour de rollover, voir 5.2)
 
-**Convention de nommage `prod`/`conso_all`/`conso_net`/`grid`/`eco`/`tableau_ext`**: ces familles sont publiees sous un sous-topic dedie plutot qu'un nom de champ plat: `base/serial/data/prod/whLifetime`, `base/serial/data/conso_all/whLifetime`, `base/serial/data/conso_net/wNow`, `base/serial/data/grid/whLifetime`, `base/serial/data/eco/whLifetime`, `base/serial/data/tableau_ext/wNow`, etc. (le nom de champ interne contient directement le `/`). `getRawData()` (8.3) publie de son cote `prod_wNow`/`conso_all_wNow`/`conso_net_wNow`: ces champs ne portent plus le suffixe `_eim` (mesureType interne de l'Envoy) — il a ete retire des topics raw pour ne pas exposer un detail d'implementation Enphase dans le nom public. `grid_eim`/`eco_eim`/`import_eim` (bases TOR) ont tous ete entierement retires, voir 6.3 "Historique".
+**Convention de nommage `prod`/`conso_all`/`conso_net`/`to_grid`/`from_grid`/`eco`/`health`**: ces familles sont publiees sous un sous-topic dedie plutot qu'un nom de champ plat: `base/serial/data/prod/whLifetime`, `base/serial/data/conso_net/wNow`, `base/serial/data/to_grid/whLifetime`, `base/serial/data/eco/whLifetime`, etc. (le nom de champ interne contient directement le `/`, que `publishFields()` transforme en sous-topic). Les cles internes sans `/` prefixees par `_` (ex: `_envoyNetImportWh`) ne sont jamais publiees. `getRawData()` (8.3) publie de son cote `prod_wNow`/`conso_all_wNow`/`conso_net_wNow` (sans suffixe `_eim`).
 
 **Pas de champ `*_kwhLifetime`**: le kWh n'est jamais publie comme champ MQTT — seul le Wh (`whLifetime`) l'est. Le kWh est calcule a l'affichage par Home Assistant via un sensor "virtuel" (`source_field` + `value_template` de division par 1000, voir `src/device-def/sensors-def.json` et 6.3 "Champs kWh").
 
@@ -597,17 +557,19 @@ Reference code:
 
 - base/serial/raw/field (non retained)
 
-Champs effectivement publies (voir 4.1):
+Champs publies a chaque tick `high_frequency.interval_ms`:
 
-- `prod_wNow`, `conso_net_wNow`, `conso_all_wNow`, `timestamp` — issus de `getRawData()`, republies a chaque tick `high_frequency.interval_ms`
-- `conso_net_energy_flow` — ajoute par `publishRawLoop`/`publishGeneralMeterRawPower` depuis le dernier etat connu du capteur general (`producing`/`consuming`), absent tant qu'aucun message du capteur n'a ete recu
+- `prod_wNow`, `timestamp` — issus de `getRawData()`;
+- `conso_net_wNow`, `conso_all_wNow` (= `prod_wNow + conso_net_wNow`), `conso_net_energy_flow` — depuis le point reseau:
+  - mode Envoy seul: CT net-consumption (`instantaneousDemand`), `energy_flow` deduit du signe;
+  - capteur general: dernier etat connu, **uniquement s'il est frais** (voir 6.4); perime ou jamais lu, ces trois champs ne sont pas publies.
 
-`conso_net_wNow`/`conso_all_wNow`/`conso_net_energy_flow` sont en realite republies deux fois plus vite que ce tick: immediatement a chaque message MQTT du capteur general (`publishGeneralMeterRawPower`, appele depuis `installMqttListeners`), en plus du heartbeat au rythme Envoy.
+Avec un capteur general, `conso_net_wNow`/`conso_all_wNow`/`conso_net_energy_flow` sont aussi republies immediatement a chaque message du capteur (`publishGeneralMeterRawPower`), en plus du heartbeat au rythme Envoy.
 
 ### 8.4 Capteurs JSON dedies
 
 - topic pv_production: energy, power, voltage, current
-- topic conso_net: energy, energy_flow, power_cons, power, voltage, current
+- topic conso_net: energy, energy_flow, power_cons, power, voltage, current — non publie si le point reseau est indisponible (capteur general perime), pour ne jamais envoyer `energy: 0` retained
 
 Reference code:
 
@@ -621,9 +583,9 @@ Actif seulement si `logging.level` (ou `LOG_LEVEL`) vaut `debug`. A chaque cycle
 - base/serial/debug/meters_readings (retained) — reponse brute de `/ivp/meters/readings` (voir 3.2)
 - base/serial/debug/consumption_reports (retained) — reponse brute de `/ivp/meters/reports/consumption` (voir 3.3)
 - base/serial/debug/production_v1 (retained) — reponse brute de `/api/v1/production` (voir 3.4)
-- base/serial/debug/tableau_ext (retained, uniquement si tableau_elec active) — dernier payload MQTT brut recu du capteur externe, tel quel (avant `parseTableauElecPayload()`, voir 6.1)
+- base/serial/debug/general_meter (retained, uniquement si un capteur general est configure) — dernier payload MQTT brut recu du capteur, tel quel (avant `parseGeneralMeterPayload()`, voir 6.2)
 
-`meters_info` ne change qu'au rythme du cache (`EnvoyApi.METERS_INFO_CACHE_TTL_MS`, 6h par defaut — voir 3.1): la valeur republiee peut donc etre agee de plusieurs heures, ce n'est pas un payload frais a chaque cycle. `tableau_ext` n'est publie que si un payload a deja ete recu au moins une fois depuis le demarrage du service.
+`meters_info` ne change qu'au rythme du cache (`EnvoyApi.METERS_INFO_CACHE_TTL_MS`, 6h par defaut — voir 3.1): la valeur republiee peut donc etre agee de plusieurs heures, ce n'est pas un payload frais a chaque cycle. `general_meter` n'est publie que si un payload a deja ete recu au moins une fois depuis le demarrage du service.
 
 Reference code:
 
@@ -632,7 +594,7 @@ Reference code:
 
 ## 9. Reference complete des champs produits
 
-Tableau de tous les champs publies sous `topicData` (`base/serial/data/*`), avec leur origine technique (endpoint + champ brut) ou le calcul qui les produit, et leur description. "Corrige" signifie: apres application de la correction tableau elec (`signedPowerW`/`energyOffsetWh`, nulle si tableau elec desactive — voir 6.3).
+Tableau de tous les champs publies sous `topicData` (`base/serial/data/*`), avec leur origine technique (endpoint + champ brut) ou le calcul qui les produit, et leur description. "Point reseau" designe la source resolue en 6: CT `net-consumption` de l'Envoy par defaut, ou capteur general s'il est configure.
 
 Les lignes `*/kwhLifetime` ne sont **jamais publiees comme champ MQTT**: ce sont des sensors HA "virtuels" (`source_field` + `value_template` /1000, voir 6.3 "Champs kWh" et `src/device-def/sensors-def.json`), affiches par Home Assistant a partir du topic Wh correspondant.
 
@@ -644,41 +606,41 @@ Les lignes `*/kwhLifetime` ne sont **jamais publiees comme champ MQTT**: ce sont
 | `prod/wNow_binary` | Calcule: `1` si `prod/wNow > 5` sinon `0` | Indicateur binaire "production active" (seuil de 5W pour ignorer le bruit de mesure nocturne) |
 | `prod/voltage` | `/ivp/meters/readings`, compteur `production`, `voltage` | Tension mesuree cote production (V) |
 | `prod/current` | `/ivp/meters/readings`, compteur `production`, `current` | Courant mesure cote production (A) |
-| `prod/whLifetime` | `/ivp/meters/readings`, compteur `production`, `actEnergyDlvd` | Energie produite cumulee depuis l'installation (Wh) — fiable, non affectee par le tableau ext |
+| `prod/whLifetime` | `/ivp/meters/readings`, compteur `production`, `actEnergyDlvd` | Energie produite cumulee depuis l'installation (Wh) — fiable, toujours lue sur l'Envoy |
 | `prod/kwhLifetime` | Sensor HA virtuel: `source_field: "prod/whLifetime"`, `value_template` /1000 | Affichage kWh, non publie sur MQTT |
 | `prod/wattHoursToday` | `/api/v1/production`, `wattHoursToday` | Energie produite depuis minuit selon l'Envoy lui-meme (indicatif, non utilise dans les calculs de `*_today`, voir 3.5) |
 | `prod/today` | Calcule, voir 9.5 | Production depuis minuit (Wh), calcul interne |
 | `prod/yesterday` | Calcule, voir 9.5 | Production de la veille (Wh) |
 
-### 9.2 Consommation nette (net-consumption)
+### 9.2 Consommation nette (point reseau)
 
 | Champ | Origine / Calcul | Description |
 |---|---|---|
-| `conso_net/wNow` | `/ivp/meters/readings`, compteur `net-consumption`, `instantaneousDemand`, corrige (`+= signedPowerW`) | Bilan de puissance net instantane (W): positif = import du reseau, negatif = export vers le reseau |
-| `conso_net/voltage` | `/ivp/meters/readings`, compteur `net-consumption`, `voltage` | Tension mesuree cote compteur net |
-| `conso_net/current` | Calcule: `I = P / U` a partir de `conso_net/wNow` corrige et `conso_net/voltage` | Courant recalcule (le champ brut `current` du compteur net-consumption est ecrase par ce recalcul) |
-| `conso_net/whLifetime` | `/ivp/meters/reports/consumption`, reportType `net-consumption`, `whDlvdCum`, corrige (`+= energyOffsetWh`) | Solde net cumule depuis l'installation (Wh); peut monter **et** descendre selon la balance prod/conso (voir 3.5, 9.6) |
-| `conso_net/kwhLifetime` | Sensor HA virtuel: `source_field: "conso_net/whLifetime"`, `value_template` /1000 | Affichage kWh, non publie sur MQTT |
+| `conso_net/wNow` | Point reseau: `instantaneousDemand` du CT net-consumption, ou `power_field` du capteur general | Bilan de puissance net instantane (W): positif = import, negatif = export |
+| `conso_net/current` | Point reseau: `current` du CT, ou `current_field` du capteur general | Courant au point reseau (A) |
+| `conso_net/energy_flow` | Capteur general (`energy_flow_field`), sinon deduit du signe de `conso_net/wNow` | `producing` (export) / `consuming` (import) |
+| `conso_net/whLifetime` | `import - export` (point reseau); repli mode Envoy seul sans index: report `net-consumption` `whDlvdCum` | Solde net cumule (Wh) |
+| `conso_net/kwhLifetime` | Sensor HA virtuel (`source_field: "conso_net/whLifetime"`) | Affichage kWh, non publie sur MQTT |
 
-### 9.3 Consommation totale (total-consumption)
-
-| Champ | Origine / Calcul | Description |
-|---|---|---|
-| `conso_all/wNow` | `/ivp/meters/reports/consumption`, reportType `total-consumption`, `currW`, corrige (`+= signedPowerW`) | Puissance totale consommee par le foyer, tous circuits vus par l'Envoy (W) |
-| `conso_all/rmsCurrent` | `/ivp/meters/reports/consumption`, reportType `total-consumption`, `rmsCurrent` | Courant RMS cote consommation totale (A) |
-| `conso_all/rmsVoltage` | `/ivp/meters/reports/consumption`, reportType `total-consumption`, `rmsVoltage` | Tension RMS cote consommation totale (V) |
-| `conso_all/whLifetime` | `/ivp/meters/reports/consumption`, reportType `total-consumption`, `whDlvdCum`, corrige (`+= energyOffsetWh`) | Energie totale consommee cumulee depuis l'installation (Wh) |
-| `conso_all/kwhLifetime` | Sensor HA virtuel: `source_field: "conso_all/whLifetime"`, `value_template` /1000 | Affichage kWh, non publie sur MQTT |
-
-### 9.4 Puissance instantanee grid/eco (derivees du compteur net-consumption)
-
-`grid`/`eco` en `whLifetime` (cumul) ne sont **pas** derives de ce compteur, mais par conservation d'energie (voir 6.3). Seules leurs variantes instantanees (`wNow`) restent basees sur le TOR.
+### 9.3 Consommation totale
 
 | Champ | Origine / Calcul | Description |
 |---|---|---|
-| `grid/wNow` | Calcule: `abs(conso_net/wNow corrige)` si negatif, sinon `0` | Puissance exportee instantanee (W) |
-| `grid/wNow_binary` | Calcule: `1` si `conso_net/wNow` corrige `> 0` (import), sinon `0` | Indicateur binaire "en import" a l'instant T |
-| `eco/wNow` | Calcule: `prod/wNow + conso_net/wNow corrige` si ce dernier est negatif, sinon `prod/wNow` | Puissance instantanee autoconsommee grace au solaire (W) |
+| `conso_all/wNow` | `prod/wNow + conso_net/wNow` | Puissance totale consommee par le foyer (W) |
+| `conso_all/rmsCurrent` | `/ivp/meters/reports/consumption`, `total-consumption`, `rmsCurrent` | Courant RMS cote consommation totale (A), brut Envoy |
+| `conso_all/whLifetime` | `import + eco/whLifetime`; repli mode Envoy seul sans index: report `total-consumption` `whDlvdCum` | Energie totale consommee cumulee (Wh) |
+| `conso_all/kwhLifetime` | Sensor HA virtuel (`source_field: "conso_all/whLifetime"`) | Affichage kWh, non publie sur MQTT |
+
+### 9.4 Reseau et autoconsommation (to_grid / from_grid / eco)
+
+| Champ | Origine / Calcul | Description |
+|---|---|---|
+| `to_grid/wNow` | `abs(conso_net/wNow)` si negatif, sinon `0` | Puissance exportee instantanee (W) |
+| `to_grid/wNow_binary` | `1` si `conso_net/wNow < 0` (export), sinon `0` | Indicateur binaire "en export" a l'instant T (avant v0.2.10: inverse, 1 en import) |
+| `from_grid/wNow` | `conso_net/wNow` si positif, sinon `0` | Puissance tiree du reseau (W) |
+| `to_grid/whLifetime` | Index export du point reseau (`actEnergyRcvd` du CT, ou `export_index_field` - baseline) | Energie exportee cumulee (Wh) |
+| `eco/wNow` | `prod/wNow + conso_net/wNow` si ce dernier est negatif, sinon `prod/wNow` | Puissance autoconsommee (W) |
+| `eco/whLifetime` | `prod/whLifetime - to_grid/whLifetime` (prod rebaselinee en mode capteur general) | Energie autoconsommee cumulee (Wh) |
 
 ### 9.5 Journalier (`_today` / `_yesterday` / `_00h`)
 
@@ -690,12 +652,14 @@ Applicable a chaque capteur de `dailySensors`: `conso_all`, `conso_net`, `prod`,
 | `<capteur>_yesterday` | Calcule: valeur de `<capteur>_today` figee au moment du dernier changement de jour detecte (rollover) | Valeur de la veille, mise a jour une fois par jour au rollover, stable le reste du temps |
 | `<capteur>_whLifetime_00h` (topic technique, retained) | Recopie de la reference interne `midnightReferences[<capteur>]` | Reference whLifetime prise a minuit, utilisee en interne pour calculer `*_today`; publiee pour debug/HA, pas un calcul en soi |
 
-### 9.6 Tableau ext deporte (si active)
+### 9.7 Sante
 
 | Champ | Origine / Calcul | Description |
 |---|---|---|
-| `tableau_ext/wNow` | Calcule: dernier `currentPowerW` recu par MQTT du capteur externe, x `sign` (config) | Puissance instantanee du tableau elec deporte (W), signee selon la config |
-| `tableau_ext/whOffset` | Calcule: `energyFromIndexWh` (cumul differentiel de l'index du capteur externe x `sign`) | Decalage d'energie (`energyOffsetWh`) utilise pour corriger conso (Wh) |
+| `health/problem` | `ON` apres `health.failure_threshold` cycles full consecutifs en echec | Alerte polling Envoy |
+| `health/last_success_ts`, `health/consecutive_failures`, `health/last_error` | Etat du cycle full | Diagnostic polling Envoy |
+| `health/general_meter_problem` | `ON` si le capteur general est perime (6.4) — uniquement si configure | Alerte capteur general |
+| `health/general_meter_last_seen_ts` | Date du dernier message exploitable du capteur general — uniquement si configure | Diagnostic capteur general |
 
 ### 9.8 Divers / technique
 
@@ -714,10 +678,12 @@ Repackagent des champs deja documentes ci-dessus, sans nouveau calcul — voir `
 
 ## 10. Cas limites et garanties
 
-- Si index_field absent: correction energie externe desactivee (offset = 0)
-- Si index recule fortement (delta < -1 Wh): reset non committe immediatement, mis en attente de confirmation sur 3 lectures consecutives coherentes (voir 6.3) — protege contre un payload glitché (null/0) isole
-- Si erreur endpoint: la boucle continue, warning logge
-- Si token expire/401: reauth + retry automatique
+- Sans capteur general: tout le point reseau vient du CT net-consumption de l'Envoy.
+- Capteur general configure mais jamais lu, annonce hors ligne ou muet depuis plus de `max_age_s`: aucun champ du point reseau publie (pas de valeur figee, pas de repli sur le CT), `health/general_meter_problem` a `ON`.
+- Index du capteur general en baisse (glitch, redemarrage): lecture ignoree (garde-fou monotone, 6.3).
+- Champ index `null`: invalide, jamais lu comme `0`.
+- Si erreur endpoint: la boucle continue, warning logge.
+- Si token expire/401: reauth + retry automatique.
 
 ## 11. Checklist d integration Docusaurus
 

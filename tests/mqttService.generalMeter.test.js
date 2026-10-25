@@ -58,6 +58,12 @@ const SAMPLE_PAYLOAD = JSON.stringify({
   voltage: 226.8,
 });
 
+// Simule un message recent du capteur general (sinon il est jugé perimé, voir
+// isGeneralMeterStale) quand un test positionne son etat directement.
+function markFresh(service) {
+  service.generalMeter.state.lastMessageAt = Date.now();
+}
+
 function flushMicrotasks() {
   return new Promise((resolve) => setImmediate(resolve));
 }
@@ -167,7 +173,7 @@ test("applyGeneralMeterReading: sans baseline configurée, la lecture est ignor�
   const { service } = createService(); // pas de baseline
   service.applyGeneralMeterReading(service.generalMeter.state.import, 4_769_550, "import");
 
-  assert.equal(service.generalMeter.state.import.energyWh, 0);
+  assert.equal(service.generalMeter.state.import.energyWh, undefined);
 });
 
 test("applyGeneralMeterReading: la baseline est une constante de config, jamais capturée/modifiée par le code", () => {
@@ -348,6 +354,7 @@ test("publishRawLoop republie prod/conso_net/conso_all et met a jour lastProdWNo
     },
   });
   service.generalMeter.state.currentPowerW = 300; // dernier connu du capteur general
+  markFresh(service);
   service.running = true;
 
   await service.publishRawLoop();
@@ -371,6 +378,7 @@ test("publishRawLoop republie conso_net_energy_flow en heartbeat depuis le derni
   });
   service.generalMeter.state.currentPowerW = -300;
   service.generalMeter.state.energyFlow = "producing";
+  markFresh(service);
   service.running = true;
 
   await service.publishRawLoop();
@@ -406,6 +414,7 @@ test("publishRawLoop clampe prod_wNow sous 5W a 0, repercute sur conso_all", asy
     },
   });
   service.generalMeter.state.currentPowerW = 100;
+  markFresh(service);
   service.running = true;
 
   await service.publishRawLoop();
@@ -427,6 +436,7 @@ test("deriveFullData integre conso_net/current/grid/eco/conso_all depuis l'etat 
   service.generalMeter.state.currentA = 1.38;
   service.generalMeter.state.import.energyWh = 5_000;
   service.generalMeter.state.export.energyWh = 1_200;
+  markFresh(service);
 
   const out = service.deriveFullData({ "prod/wNow": 1000, "prod/whLifetime": 50_000 });
 
@@ -451,6 +461,7 @@ test("deriveFullData applique prodBaselineWh a eco/conso_all sans toucher au pro
   service.generalMeter.state.currentPowerW = 0;
   service.generalMeter.state.import.energyWh = 1_080;
   service.generalMeter.state.export.energyWh = 0;
+  markFresh(service);
 
   const out = service.deriveFullData({ "prod/whLifetime": 12_726_270 });
 
@@ -469,4 +480,178 @@ test("deriveFullData ne produit aucun champ derive du capteur général tant qu'
   assert.equal(out["to_grid/whLifetime"], undefined);
   assert.equal(out["eco/whLifetime"], undefined);
   assert.equal(out["conso_all/whLifetime"], undefined);
+});
+
+test("getExternalInputs: aucun index import/export tant qu'aucune lecture n'a ete recue (jamais 0 au demarrage)", () => {
+  const { service } = createService({ generalMeterImportBaselineWh: 1_000, generalMeterExportBaselineWh: 10 });
+
+  const inputs = service.getExternalInputs();
+
+  assert.equal(inputs.generalMeterImportWhLifetime, undefined);
+  assert.equal(inputs.generalMeterExportWhLifetime, undefined);
+  const out = service.deriveFullData({ "prod/whLifetime": 50_000 });
+  assert.equal(out["to_grid/whLifetime"], undefined);
+  assert.equal(out["conso_net/whLifetime"], undefined);
+});
+
+test("applyGeneralMeterReading: une baseline de continuité negative est acceptée", () => {
+  const { service } = createService({ generalMeterExportBaselineWh: -114_000 });
+  const register = service.generalMeter.state.export;
+
+  service.applyGeneralMeterReading(register, 10, "export");
+
+  assert.equal(register.energyWh, 114_010);
+});
+
+test("isGeneralMeterStale: perimé sans message, frais apres un message, perimé au-dela de max_age", () => {
+  const { service } = createService();
+  service.generalMeter.maxAgeMs = 30_000;
+  const now = 1_000_000;
+
+  assert.equal(service.isGeneralMeterStale(now), true); // jamais rien recu
+  service.generalMeter.state.lastMessageAt = now - 10_000;
+  assert.equal(service.isGeneralMeterStale(now), false);
+  service.generalMeter.state.lastMessageAt = now - 31_000;
+  assert.equal(service.isGeneralMeterStale(now), true);
+});
+
+test("isGeneralMeterStale: toujours false sans capteur général configuré (mode Envoy seul)", () => {
+  const { service } = createService({ generalMeterTopic: "" });
+  assert.equal(service.isGeneralMeterStale(), false);
+});
+
+test("topic de disponibilité: offline rend le capteur perimé, un message de données le rétablit", async () => {
+  const { service } = createService();
+  service.generalMeter.availabilityTopic = "esphome/general/LWT";
+
+  let messageHandler;
+  service.installMqttListeners({
+    subscribe() {},
+    on(event, handler) {
+      if (event === "message") messageHandler = handler;
+    },
+  });
+
+  messageHandler(Buffer.from("zigbee2mqtt/general"), Buffer.from(SAMPLE_PAYLOAD));
+  assert.equal(service.isGeneralMeterStale(), false);
+
+  messageHandler(Buffer.from("esphome/general/LWT"), Buffer.from("offline"));
+  assert.equal(service.isGeneralMeterStale(), true);
+
+  messageHandler(Buffer.from("zigbee2mqtt/general"), Buffer.from(SAMPLE_PAYLOAD));
+  assert.equal(service.isGeneralMeterStale(), false);
+  await flushMicrotasks();
+});
+
+test("topic de disponibilité: accepte aussi le format JSON Zigbee2MQTT {\"state\": ...}", () => {
+  const { service } = createService();
+  service.generalMeter.state.lastMessageAt = Date.now();
+
+  service.handleGeneralMeterAvailability('{"state":"offline"}');
+  assert.equal(service.generalMeter.state.available, false);
+  service.handleGeneralMeterAvailability('{"state":"online"}');
+  assert.equal(service.generalMeter.state.available, true);
+  service.handleGeneralMeterAvailability("n'importe quoi");
+  assert.equal(service.generalMeter.state.available, true);
+});
+
+test("publishRawLoop: capteur général perimé => ni conso_net_wNow ni conso_all_wNow (pas de valeur figée)", async () => {
+  const { service, publishedTopics } = createService({
+    api: {
+      getRawData: async () => {
+        service.running = false;
+        return { prod_wNow: 1200, conso_net_wNow: -999, conso_all_wNow: -999 };
+      },
+    },
+  });
+  service.generalMeter.state.currentPowerW = 300;
+  service.generalMeter.state.energyFlow = "consuming";
+  service.generalMeter.state.lastMessageAt = Date.now() - 10 * 60_000; // silence de 10 min
+  service.running = true;
+
+  await service.publishRawLoop();
+
+  const byTopic = Object.fromEntries(publishedTopics.map((p) => [p.topic, p.payload]));
+  assert.equal(byTopic["envoy/123456789/raw/prod_wNow"], "1200");
+  assert.equal(byTopic["envoy/123456789/raw/conso_net_wNow"], undefined);
+  assert.equal(byTopic["envoy/123456789/raw/conso_all_wNow"], undefined);
+  assert.equal(byTopic["envoy/123456789/raw/conso_net_energy_flow"], undefined);
+});
+
+test("publishRawLoop sans capteur général: conso_net/conso_all/energy_flow depuis le CT net-consumption Envoy", async () => {
+  const { service, publishedTopics } = createService({
+    generalMeterTopic: "",
+    api: {
+      getRawData: async () => {
+        service.running = false;
+        return { prod_wNow: 1200, conso_net_wNow: -400, conso_all_wNow: 777 };
+      },
+    },
+  });
+  service.running = true;
+
+  await service.publishRawLoop();
+
+  const byTopic = Object.fromEntries(publishedTopics.map((p) => [p.topic, p.payload]));
+  assert.equal(byTopic["envoy/123456789/raw/conso_net_wNow"], "-400");
+  assert.equal(byTopic["envoy/123456789/raw/conso_all_wNow"], "800"); // prod + net
+  assert.equal(byTopic["envoy/123456789/raw/conso_net_energy_flow"], "producing");
+});
+
+test("deriveFullData: capteur général perimé => aucun champ du point réseau, même avec un état connu", () => {
+  const { service } = createService({ generalMeterImportBaselineWh: 0, generalMeterExportBaselineWh: 0 });
+  service.generalMeter.state.currentPowerW = 320;
+  service.generalMeter.state.import.energyWh = 5_000;
+  service.generalMeter.state.export.energyWh = 1_200;
+  service.generalMeter.state.available = false; // LWT offline
+
+  const out = service.deriveFullData({ "prod/wNow": 1000, "prod/whLifetime": 50_000, "conso_net/wNow": 7 });
+
+  assert.equal(out["conso_net/wNow"], undefined);
+  assert.equal(out["to_grid/whLifetime"], undefined);
+  assert.equal(out["eco/whLifetime"], undefined);
+  assert.equal(out["prod/whLifetime"], 50_000);
+});
+
+test("publishHealth publie health/general_meter_problem (ON si perimé) et last_seen", async () => {
+  const { service, publishedTopics } = createService();
+
+  await service.publishHealth();
+  let byTopic = Object.fromEntries(publishedTopics.map((p) => [p.topic, p.payload]));
+  assert.equal(byTopic["envoy/123456789/data/health/general_meter_problem"], "ON");
+  assert.equal(byTopic["envoy/123456789/data/health/general_meter_last_seen_ts"], undefined);
+
+  publishedTopics.length = 0;
+  service.generalMeter.state.lastMessageAt = 1_700_000_000_000;
+  service.generalMeter.maxAgeMs = Infinity;
+  await service.publishHealth();
+  byTopic = Object.fromEntries(publishedTopics.map((p) => [p.topic, p.payload]));
+  assert.equal(byTopic["envoy/123456789/data/health/general_meter_problem"], "OFF");
+  assert.equal(byTopic["envoy/123456789/data/health/general_meter_last_seen_ts"], "1700000000");
+});
+
+test("publishHealth ne publie aucun champ general_meter sans capteur général", async () => {
+  const { service, publishedTopics } = createService({ generalMeterTopic: "" });
+
+  await service.publishHealth();
+
+  assert.equal(publishedTopics.some((p) => p.topic.includes("general_meter")), false);
+});
+
+test("publishConsumptionSensors ne publie rien si le point réseau est indisponible (pas d'energy 0 retained)", async () => {
+  const { publishConsumptionSensors } = await import("../src/ha/energySensors.js");
+  const published = [];
+  const mqtt = { publish: (topic, payload, _opts, cb) => { published.push({ topic, payload }); cb(); } };
+
+  await publishConsumptionSensors({ mqtt, topic: "envoy/conso_net", data: { "prod/voltage": 230 }, log: createSilentLog() });
+  assert.equal(published.length, 0);
+
+  await publishConsumptionSensors({
+    mqtt,
+    topic: "envoy/conso_net",
+    data: { "conso_net/wNow": 300, "conso_net/whLifetime": 2_500 },
+    log: createSilentLog(),
+  });
+  assert.equal(published.length, 1);
+  assert.equal(JSON.parse(published[0].payload).energy, 2.5);
 });

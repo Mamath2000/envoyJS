@@ -231,7 +231,54 @@ async function main() {
       });
       return `message reçu: ${message}`;
     },
-    { skip: !connectResult.ok ? "MQTT non connecté" : !generalTopic ? "non configuré (sensors.general_meter.topic absent)" : undefined },
+    { skip: !connectResult.ok ? "MQTT non connecté" : !generalTopic ? "non configuré (mode Envoy seul: point réseau lu sur le CT net-consumption)" : undefined },
+  );
+
+  // Topic de disponibilité (LWT ESPHome / availability Zigbee2MQTT): message
+  // retained, donc reçu immédiatement à l'abonnement s'il existe.
+  const availabilityTopic = config.generalMeterAvailabilityTopic;
+  await step(
+    `MQTT — disponibilité capteur général (${availabilityTopic || "?"})`,
+    async () => {
+      const message = await new Promise((resolve, reject) => {
+        const t = setTimeout(
+          () => reject(new Error(`aucun message retained reçu en ${GENERAL_METER_WAIT_MS}ms`)),
+          GENERAL_METER_WAIT_MS,
+        );
+        const onMessage = (topic, payload) => {
+          if (String(topic) !== availabilityTopic) return;
+          clearTimeout(t);
+          mqttClient.off("message", onMessage);
+          resolve(payload.toString().trim());
+        };
+        mqttClient.on("message", onMessage);
+        mqttClient.subscribe(availabilityTopic, (err) => {
+          if (err) {
+            clearTimeout(t);
+            reject(err);
+          }
+        });
+      });
+      let state = message;
+      try {
+        state = String(JSON.parse(message)?.state ?? message);
+      } catch {
+        // payload brut
+      }
+      if (state.toLowerCase() !== String(config.generalMeterPayloadAvailable).toLowerCase()) {
+        throw new Error(`capteur annoncé indisponible: ${message}`);
+      }
+      return `disponible (${message}) — max_age ${config.generalMeterMaxAgeMs / 1000}s`;
+    },
+    {
+      skip: !connectResult.ok
+        ? "MQTT non connecté"
+        : !generalTopic
+          ? "capteur général non configuré (mode Envoy seul)"
+          : !availabilityTopic
+            ? "non configuré (sensors.general_meter.availability_topic absent)"
+            : undefined,
+    },
   );
 
   if (mqttClient) await new Promise((resolve) => mqttClient.end(true, {}, resolve));

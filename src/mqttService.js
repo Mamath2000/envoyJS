@@ -12,7 +12,7 @@ import {
   publishEnergySensorDiscovery,
   publishPvProductionSensors,
 } from "./ha/energySensors.js";
-import { deriveEnvoyFields } from "./envoyDerivedFields.js";
+import { GRID_DERIVED_FIELDS, deriveEnvoyFields } from "./envoyDerivedFields.js";
 
 export class EnvoyMqttService {
   constructor({ config, api, log } = {}) {
@@ -82,13 +82,14 @@ export class EnvoyMqttService {
       "midnight-references-state.json",
     );
 
-    // Capteur general (zigbee bidirectionnel), place sur "le general" (meme
-    // point que l'ancien compteur EDF, en amont de la scission maison/tableau
-    // ext): il voit l'integralite du flux reseau de l'installation, en
-    // instantane (power/voltage/current) comme en cumule (deux registres
-    // materiels independants, import et export/"to_grid"). Remplace a la fois
-    // le TOR net-consumption de l'Envoy, le tableau elec (capteur relocalise
-    // sur le general) et le compteur EDF/Linky (tous deux retires).
+    // Capteur general (OPTIONNEL, sensors.general_meter): capteur externe
+    // bidirectionnel place au point de livraison reseau, pour les
+    // installations ou le CT net-consumption de l'Envoy ne voit pas tout le
+    // flux reseau (ex: tableau deporte hors CT). Il voit alors l'integralite
+    // de ce flux, en instantane (power/voltage/current) comme en cumule (deux
+    // registres independants, import et export/"to_grid"), et remplace
+    // entierement le CT net-consumption (voir envoyDerivedFields.js). Sans
+    // lui, tout est calcule depuis les deux CT de l'Envoy.
     //
     // La baseline de chaque registre est une CONSTANTE de configuration
     // (sensors.general_meter.import_baseline_wh/export_baseline_wh), relevée
@@ -108,7 +109,22 @@ export class EnvoyMqttService {
       importIndexField: this.config.generalMeterImportIndexField || "energy",
       exportIndexField: this.config.generalMeterExportIndexField || "produced_energy",
       indexUnit: this.config.generalMeterIndexUnit || "kwh",
+      // Garde de fraicheur (voir isGeneralMeterStale): un capteur muet ou
+      // annonce hors ligne ne doit jamais laisser republier ses dernieres
+      // valeurs figees (incident 2026-10-25).
+      availabilityTopic: this.config.generalMeterAvailabilityTopic,
+      payloadAvailable: String(this.config.generalMeterPayloadAvailable ?? "online").toLowerCase(),
+      payloadNotAvailable: String(this.config.generalMeterPayloadNotAvailable ?? "offline").toLowerCase(),
+      maxAgeMs: Number(this.config.generalMeterMaxAgeMs ?? 30_000),
       state: {
+        // Date (ms) du dernier message exploitable (puissance numerique).
+        lastMessageAt: undefined,
+        // Dernier etat du topic de disponibilité (true/false), undefined si
+        // non configure ou rien recu.
+        available: undefined,
+        // Dernier verdict de isGeneralMeterStale, pour ne journaliser que les
+        // transitions.
+        stale: undefined,
         currentPowerW: undefined,
         voltageV: undefined,
         currentA: undefined,
@@ -124,8 +140,11 @@ export class EnvoyMqttService {
         // Dernier payload brut recu (avant parsing), pour publication en mode
         // debug (voir publishDebugPayloads). Non persisté.
         lastRawPayload: undefined,
-        import: { baselineWh: this.config.generalMeterImportBaselineWh, energyWh: 0 },
-        export: { baselineWh: this.config.generalMeterExportBaselineWh, energyWh: 0 },
+        // energyWh reste undefined tant qu'aucune lecture valide n'a ete
+        // recue: un 0 initial etait publié (retained) des le demarrage, avant
+        // le premier message du capteur (incident 2026-10-25).
+        import: { baselineWh: this.config.generalMeterImportBaselineWh, energyWh: undefined },
+        export: { baselineWh: this.config.generalMeterExportBaselineWh, energyWh: undefined },
       },
     };
 
@@ -366,9 +385,7 @@ export class EnvoyMqttService {
     await this.republishMidnightReferencesToMqtt();
 
     if (!this.generalMeter.topic) {
-      this.log.warn(
-        "capteur général non configuré (sensors.general_meter.topic): conso_net, import, to_grid/from_grid et eco ne seront pas produits",
-      );
+      this.log.info("capteur général non configuré: point réseau lu sur le CT net-consumption de l'Envoy");
     } else {
       if (!Number.isFinite(this.generalMeter.state.import.baselineWh)) {
         this.log.warn(
@@ -434,7 +451,23 @@ export class EnvoyMqttService {
       "health/last_error",
       "health/problem",
     ];
-    const allFields = [...Object.keys(dataForFields), ...dailyKeys, ...yesterdayKeys, ...healthKeys];
+    if (this.generalMeter.topic) healthKeys.push("health/general_meter_problem", "health/general_meter_last_seen_ts");
+
+    // Capteur general configure: ses champs peuvent etre absents de
+    // dataForFields (aucun message encore recu, ou capteur perime) au moment
+    // de la decouverte — on les declare quand meme, sinon HA ne les
+    // decouvrirait qu'au rollover minuit suivant.
+    const dataFields = new Set(Object.keys(dataForFields));
+    if (this.generalMeter.topic) for (const field of GRID_DERIVED_FIELDS) dataFields.add(field);
+    for (const sensor of this.dailySensors) {
+      if (!dataFields.has(sensor)) continue;
+      const todayKey = sensor.replace("whLifetime", "today");
+      if (!dailyKeys.includes(todayKey)) {
+        dailyKeys.push(todayKey);
+        yesterdayKeys.push(sensor.replace("whLifetime", "yesterday"));
+      }
+    }
+    const allFields = [...dataFields, ...dailyKeys, ...yesterdayKeys, ...healthKeys];
 
     await publishHaAutodiscoveryDynamic({
       mqtt: this.mustClient(),
@@ -481,7 +514,10 @@ export class EnvoyMqttService {
         indexUnit: this.generalMeter.indexUnit,
         importBaselineWh: this.generalMeter.state.import.baselineWh,
         exportBaselineWh: this.generalMeter.state.export.baselineWh,
+        availabilityTopic: this.generalMeter.availabilityTopic,
+        maxAgeMs: this.generalMeter.maxAgeMs,
       });
+      if (this.generalMeter.availabilityTopic) client.subscribe(this.generalMeter.availabilityTopic);
     }
 
     client.subscribe(this.topicAccessTokenRequest);
@@ -497,12 +533,23 @@ export class EnvoyMqttService {
         return;
       }
 
+      if (this.generalMeter.availabilityTopic && topic === this.generalMeter.availabilityTopic) {
+        this.handleGeneralMeterAvailability(payload);
+        return;
+      }
+
       if (this.generalMeter.topic && topic === this.generalMeter.topic) {
         this.generalMeter.state.lastRawPayload = payload;
 
         const { powerW, voltageV, currentA, energyFlow, importWh, exportWh } =
           this.parseGeneralMeterPayload(payload);
         if (!Number.isFinite(powerW)) return;
+
+        // Un message exploitable prouve que le capteur est en ligne, meme si
+        // son LWT retained dit encore le contraire.
+        this.generalMeter.state.lastMessageAt = Date.now();
+        if (this.generalMeter.availabilityTopic) this.generalMeter.state.available = true;
+        this.refreshGeneralMeterStaleness();
 
         this.generalMeter.state.currentPowerW = powerW;
         if (Number.isFinite(voltageV)) this.generalMeter.state.voltageV = voltageV;
@@ -530,6 +577,63 @@ export class EnvoyMqttService {
         });
       }
     });
+  }
+
+  // Topic de disponibilité du capteur general: payload brut ("online"/
+  // "offline", LWT ESPHome) ou JSON {"state": "online"} (availability
+  // Zigbee2MQTT). Une valeur inconnue est ignorée.
+  handleGeneralMeterAvailability(payload) {
+    let value = String(payload ?? "").trim();
+    try {
+      const parsed = JSON.parse(value);
+      if (parsed && typeof parsed === "object" && parsed.state != null) value = String(parsed.state);
+    } catch {
+      // payload brut
+    }
+    value = value.toLowerCase();
+
+    if (value === this.generalMeter.payloadAvailable) this.generalMeter.state.available = true;
+    else if (value === this.generalMeter.payloadNotAvailable) this.generalMeter.state.available = false;
+    else return;
+
+    if (this.refreshGeneralMeterStaleness() && this.mqttClient) {
+      this.publishHealth().catch((err) => {
+        this.log.warn("publication santé échouée", { message: err?.message ?? String(err) });
+      });
+    }
+  }
+
+  // Le capteur general configure est-il inutilisable a l'instant `now` ?
+  // Perime si annonce hors ligne, si aucun message n'a encore ete recu, ou si
+  // le dernier date de plus de maxAgeMs. Toujours false sans capteur general
+  // (le CT Envoy est alors la source, voir envoyDerivedFields.js).
+  isGeneralMeterStale(now = Date.now()) {
+    if (!this.generalMeter.topic) return false;
+    const { available, lastMessageAt } = this.generalMeter.state;
+    if (available === false) return true;
+    if (lastMessageAt == null) return true;
+    return now - lastMessageAt > this.generalMeter.maxAgeMs;
+  }
+
+  // Recalcule l'etat perime/frais et journalise les transitions. Renvoie true
+  // si l'etat a change.
+  refreshGeneralMeterStaleness(now = Date.now()) {
+    const stale = this.isGeneralMeterStale(now);
+    const previous = this.generalMeter.state.stale;
+    if (stale === previous) return false;
+    this.generalMeter.state.stale = stale;
+
+    const lastMessageAt = this.generalMeter.state.lastMessageAt;
+    if (stale && previous !== undefined) {
+      this.log.warn("capteur général périmé: champs du point réseau suspendus", {
+        available: this.generalMeter.state.available,
+        lastMessageAgeMs: lastMessageAt == null ? undefined : now - lastMessageAt,
+        maxAgeMs: this.generalMeter.maxAgeMs,
+      });
+    } else if (!stale) {
+      this.log.info("capteur général disponible: champs du point réseau publiés");
+    }
+    return true;
   }
 
   async publishGeneralMeterRawPower(powerW) {
@@ -565,22 +669,36 @@ export class EnvoyMqttService {
           this.generalMeter.state.lastProdWNow = prodW;
         }
 
-        // conso_net_wNow/conso_all_wNow sont republiés ici comme
-        // heartbeat (au rythme du tick Envoy) à partir du dernier état connu
-        // du capteur général — leur publication "rapide" a lieu par ailleurs
-        // dès reception d'un message MQTT du capteur (voir
-        // publishGeneralMeterRawPower, appelé depuis installMqttListeners).
-        const netW = Number.isFinite(this.generalMeter.state.currentPowerW)
-          ? this.generalMeter.state.currentPowerW
-          : 0;
-        const adjustedRawData = {
-          ...rawData,
-          prod_wNow: prodW,
-          conso_net_wNow: Math.round(netW),
-          conso_all_wNow: Math.round(this.generalMeter.state.lastProdWNow + netW),
-        };
-        if (this.generalMeter.state.energyFlow != null) {
-          adjustedRawData.conso_net_energy_flow = this.generalMeter.state.energyFlow;
+        const adjustedRawData = { ...rawData, prod_wNow: prodW };
+        delete adjustedRawData.conso_net_wNow;
+        delete adjustedRawData.conso_all_wNow;
+
+        if (!this.generalMeter.topic) {
+          // Mode Envoy seul: solde net lu sur le CT net-consumption, meme
+          // identite conso_all = prod + net que cote full (deriveEnvoyFields).
+          const netW = Number(rawData.conso_net_wNow);
+          if (Number.isFinite(netW)) {
+            adjustedRawData.conso_net_wNow = Math.round(netW);
+            adjustedRawData.conso_all_wNow = Math.round(this.generalMeter.state.lastProdWNow + netW);
+            adjustedRawData.conso_net_energy_flow = netW < 0 ? "producing" : "consuming";
+          }
+        } else {
+          // conso_net_wNow/conso_all_wNow sont republiés ici comme heartbeat
+          // (au rythme du tick Envoy) à partir du dernier état connu du
+          // capteur général, tant qu'il est frais — leur publication "rapide"
+          // a lieu par ailleurs dès reception d'un message MQTT du capteur
+          // (voir publishGeneralMeterRawPower, appelé depuis
+          // installMqttListeners). Perimé: rien n'est publié (pas de valeur
+          // figée).
+          this.refreshGeneralMeterStaleness();
+          if (!this.generalMeter.state.stale) {
+            const netW = this.generalMeter.state.currentPowerW;
+            adjustedRawData.conso_net_wNow = Math.round(netW);
+            adjustedRawData.conso_all_wNow = Math.round(this.generalMeter.state.lastProdWNow + netW);
+            if (this.generalMeter.state.energyFlow != null) {
+              adjustedRawData.conso_net_energy_flow = this.generalMeter.state.energyFlow;
+            }
+          }
         }
 
         await this.publishFields(this.topicRaw, adjustedRawData, { retain: false, debug: false });
@@ -669,6 +787,14 @@ export class EnvoyMqttService {
     };
     if (this.health.lastSuccessAt != null) {
       fields["health/last_success_ts"] = Math.floor(this.health.lastSuccessAt / 1000);
+    }
+    // Capteur general (si configure): ON des qu'il est perimé — les champs
+    // du point reseau ne sont alors plus publiés (voir deriveEnvoyFields).
+    if (this.generalMeter.topic) {
+      this.refreshGeneralMeterStaleness();
+      fields["health/general_meter_problem"] = this.isGeneralMeterStale() ? "ON" : "OFF";
+      const lastMessageAt = this.generalMeter.state.lastMessageAt;
+      if (lastMessageAt != null) fields["health/general_meter_last_seen_ts"] = Math.floor(lastMessageAt / 1000);
     }
     await this.publishFields(this.topicData, fields, { retain: true, debug: false });
   }
@@ -991,7 +1117,7 @@ export class EnvoyMqttService {
     }
 
     const candidateEnergyWh = indexWh - registerState.baselineWh;
-    if (candidateEnergyWh < registerState.energyWh) {
+    if (registerState.energyWh != null && candidateEnergyWh < registerState.energyWh) {
       this.log.debug(`lecture ${label} ignorée: energyWh en baisse (glitch probable)`, {
         previousEnergyWh: Math.round(registerState.energyWh),
         candidateEnergyWh: Math.round(candidateEnergyWh),
@@ -1007,6 +1133,8 @@ export class EnvoyMqttService {
     const exportState = this.generalMeter.state.export;
 
     return {
+      generalMeterConfigured: Boolean(this.generalMeter.topic),
+      generalMeterStale: this.isGeneralMeterStale(),
       generalMeterPowerW: this.generalMeter.state.currentPowerW,
       generalMeterCurrentA: this.generalMeter.state.currentA,
       generalMeterEnergyFlow: this.generalMeter.state.energyFlow,

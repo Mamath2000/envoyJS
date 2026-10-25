@@ -67,7 +67,16 @@ export async function publishPvProductionSensors({ mqtt, topic, data, log }) {
 
 export async function publishConsumptionSensors({ mqtt, topic, data, log }) {
   const logger = log ?? createLogger({ level: process.env.LOG_LEVEL ?? "info", component: "ha" });
-  const wNow = Number(data["conso_net/wNow"] ?? 0);
+
+  // Point reseau indisponible (capteur general perimé ou pas encore lu, voir
+  // envoyDerivedFields.js): ne rien publier plutot qu'un energy a 0 retained,
+  // que HA (total_increasing) prendrait pour un reset du compteur.
+  if (!Number.isFinite(Number(data["conso_net/whLifetime"])) || data["conso_net/wNow"] == null) {
+    logger.debug("consumption sensors non publiés: point réseau indisponible", { topic });
+    return;
+  }
+
+  const wNow = Number(data["conso_net/wNow"]);
 
   const payload = {
     energy: toKwh(data["conso_net/whLifetime"]),

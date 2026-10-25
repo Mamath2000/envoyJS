@@ -37,22 +37,37 @@ sensors:
     topic: "envoy/conso_net_energy"
     name: "Conso Nette Energy"
     
-  general_meter:
-    topic: "zigbee2mqtt/general"           # capteur bidirectionnel place sur le general
-    power_field: "power"                   # puissance instantanee (W), non signee: le sens vient de energy_flow_field
-    voltage_field: "voltage"
-    current_field: "current"
-    energy_flow_field: "energy_flow"       # "producing"/"consuming": signe power_field (négatif si producing), remonté tel quel a HA (conso_net/energy_flow)
-    import_index_field: "energy"           # index cumulé importé
-    export_index_field: "produced_energy"  # index cumulé exporté/injecté ("to_grid")
-    index_unit: "kwh"                      # "kwh", "wh" ou "auto"
-    # Index brut releve UNE SEULE FOIS a l'installation physique du capteur
-    # sur le general (en Wh) — jamais recapturé/mis a jour automatiquement.
-    import_baseline_wh: 0
-    export_baseline_wh: 0
-    # prod/whLifetime (Envoy) au meme instant — usage interne uniquement
-    # (eco/conso_all), n'affecte jamais le champ publié prod/whLifetime.
-    prod_baseline_wh: 0
+  # OPTIONNEL — capteur général externe. Sans cette section, le point réseau
+  # (import/export, conso_net, to_grid, eco, conso_all) est calculé depuis les
+  # deux CT de l'Envoy (production + net-consumption), ce qui suffit pour une
+  # installation standard. À n'activer que si le CT net-consumption ne voit pas
+  # tout le flux réseau (ex: tableau déporté hors CT) : le capteur remplace
+  # alors entièrement ce CT.
+  # general_meter:
+  #   topic: "esphome/general/state"         # payload JSON du capteur
+  #   power_field: "power"                   # puissance instantanée (W) ; signée par energy_flow si présent
+  #   voltage_field: "voltage"
+  #   current_field: "current"
+  #   energy_flow_field: "energy_flow"       # "producing"/"consuming" (optionnel : sinon déduit du signe)
+  #   import_index_field: "energy"           # index cumulé importé
+  #   export_index_field: "produced_energy"  # index cumulé exporté/injecté ("to_grid")
+  #   index_unit: "wh"                       # "kwh", "wh" ou "auto"
+  #   # Garde de fraîcheur : capteur annoncé hors ligne ou muet depuis plus de
+  #   # max_age_s => plus aucune publication des champs du point réseau
+  #   # (health/general_meter_problem passe à ON).
+  #   availability_topic: "esphome/general/LWT"  # optionnel ; accepte aussi le JSON {"state": ...} de Zigbee2MQTT
+  #   payload_available: "online"
+  #   payload_not_available: "offline"
+  #   max_age_s: 30
+  #   # Baselines (Wh) : index = brut - baseline. Constantes, jamais recapturées
+  #   # par le code. Au remplacement d'un capteur, choisir des baselines de
+  #   # continuité (brut_nouveau(t0) - index_publié(t0), éventuellement négatives)
+  #   # pour que les whLifetime publiés ne sautent pas.
+  #   import_baseline_wh: 0
+  #   export_baseline_wh: 0
+  #   # prod/whLifetime (Envoy) à l'instant de la pose — usage interne uniquement
+  #   # (eco/conso_all), n'affecte jamais le champ publié prod/whLifetime.
+  #   prod_baseline_wh: 0
 
 state:
   midnight_references_file: "data/midnight-references-state.json"  # persistance des references _00h/dernier rollover entre redémarrages
