@@ -346,6 +346,7 @@ test("publishRawLoop republie prod/conso_net/conso_all et met a jour lastProdWNo
         service.running = false; // une seule iteration de la boucle
         return {
           prod_wNow: 1200,
+          prod_whLifetime: 5432100,
           conso_net_wNow: -999, // valeur TOR, doit etre ecrasee
           conso_all_wNow: -999, // idem
           timestamp: 1720000000,
@@ -364,6 +365,7 @@ test("publishRawLoop republie prod/conso_net/conso_all et met a jour lastProdWNo
   assert.equal(byTopic["envoy/123456789/raw/conso_net_wNow"], "300");
   assert.equal(byTopic["envoy/123456789/raw/conso_all_wNow"], "1500");
   assert.equal(byTopic["envoy/123456789/raw/timestamp"], "1720000000");
+  assert.equal(byTopic["envoy/123456789/raw/prod_whLifetime"], "5432100");
   assert.equal(service.generalMeter.state.lastProdWNow, 1200);
 });
 

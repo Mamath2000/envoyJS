@@ -392,6 +392,9 @@ export class EnvoyApi {
       conso_all_wNow: totalConsumption?.currW ?? 0,
       conso_net_wNow: netConsumptionMeter?.instantaneousDemand ?? 0,
       prod_wNow: productionMeter?.instantaneousDemand ?? 0,
+      // Meme endpoint /ivp/meters/readings que prod_wNow: aucun appel en plus.
+      // Absent (et non 0) si non fourni, pour ne jamais publier un index a 0.
+      ...(Number.isFinite(productionMeter?.actEnergyDlvd) ? { prod_whLifetime: productionMeter.actEnergyDlvd } : {}),
       timestamp: Math.floor(Date.now() / 1000),
     };
   }

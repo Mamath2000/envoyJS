@@ -559,7 +559,7 @@ Reference code:
 
 Champs publies a chaque tick `high_frequency.interval_ms`:
 
-- `prod_wNow`, `timestamp` — issus de `getRawData()`;
+- `prod_wNow`, `prod_whLifetime` (Wh, index cumulé du compteur production — même endpoint que `prod_wNow`, absent si non fourni par l'Envoy), `timestamp` — issus de `getRawData()`;
 - `conso_net_wNow`, `conso_all_wNow` (= `prod_wNow + conso_net_wNow`), `conso_net_energy_flow` — depuis le point reseau:
   - mode Envoy seul: CT net-consumption (`instantaneousDemand`), `energy_flow` deduit du signe;
   - capteur general: dernier etat connu, **uniquement s'il est frais** (voir 6.4); perime ou jamais lu, ces trois champs ne sont pas publies.
