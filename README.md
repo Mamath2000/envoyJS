@@ -111,17 +111,11 @@ Voir [config.example.yaml](config.example.yaml).
   - `discovery.topic` (optionnel) : override du topic de config.
   - `discovery.qos_config` (défaut 1) : QoS du message discovery.
 - `sensors.pv_production.*` / `sensors.conso_net.*` : capteurs dédiés JSON.
-- `sensors.tableau_elec.*` : capteur MQTT externe injecté dans le calcul de `conso_net`.
-  - `topic` : topic MQTT contenant la puissance du tableau (nombre brut ou JSON).
-  - `power_field` (optionnel) : chemin du champ puissance à lire dans le JSON (ex: `payload.power`).
-  - `index_field` (optionnel) : chemin du champ index énergie cumulé (ex: `payload.energy`).
-  - `index_unit` (optionnel, défaut `auto`) : `kwh`, `wh` ou `auto`.
-  - `state_file` (optionnel) : fichier JSON de persistance de l'index/baseline entre redémarrages (ex: `data/tableau-elec-state.json`).
-    - L'énergie externe est corrigée uniquement depuis le différentiel d'index (aucune intégration puissance×temps dans le code).
-    - Le calcul est strictement différentiel: la première valeur reçue sert de baseline et n'est pas ajoutée aux compteurs.
-    - Au redémarrage, l'état est restauré depuis `state_file` pour continuer le calcul sans perdre l'historique.
-  - `sign` : `1` pour ajouter au net, `-1` pour soustraire.
-  - Persistance: fichier (`state_file`) + mémoire process.
+- `general_meter.*` (optionnel) : capteur général externe (ex: ESPHome `esphome/general/state`) qui remplace entièrement le CT net-consumption de l'Envoy pour le point réseau (`conso_net`, `to_grid`, `from_grid`, `eco`, `conso_all`).
+  - `topic` + `*_field` : topic JSON et chemins des champs puissance / tension / courant / index import-export.
+  - `import_baseline_wh` / `export_baseline_wh` / `prod_baseline_wh` : baselines constantes (jamais recapturées par le code) ; au remplacement du capteur, choisir des baselines de continuité pour que les `whLifetime` publiés ne sautent pas.
+  - `availability_topic` + `max_age_s` : garde de fraîcheur — capteur hors ligne ou muet => plus de publication du point réseau, `health/general_meter_problem` à `ON`.
+  - Détails : [docs/envoy-data-pipeline.md §6](docs/envoy-data-pipeline.md) et [config.example.yaml](config.example.yaml).
 - `timezone.name` : fuseau utilisé pour minuit (snapshots / yesterday).
 - `logging.level` : `silent|error|warn|info|debug`.
 - `health.failure_threshold` (défaut `3`) : nombre de cycles de polling "full" consécutifs en échec avant que `data/health/problem` passe à `ON`.
