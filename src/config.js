@@ -84,7 +84,26 @@ function loadFromYamlIfPresent() {
   return deepApplyTemplates(parsed, vars);
 }
 
+// Charge ./.env (s'il existe) dans process.env, sans écraser les variables déjà
+// définies (l'environnement réel — docker, systemd — reste prioritaire).
+function loadDotEnv() {
+  const envPath = path.join(process.cwd(), ".env");
+  if (!fs.existsSync(envPath)) return;
+  try {
+    process.loadEnvFile(envPath);
+  } catch (err) {
+    throw new Error(`Lecture de .env impossible: ${err.message}`);
+  }
+}
+
+// Secrets : la variable d'environnement (ou .env) prime sur config.yaml.
+function envOr(name, fallback) {
+  const v = process.env[name];
+  return v != null && v !== "" ? v : fallback;
+}
+
 export function loadConfig() {
+  loadDotEnv();
   const fileCfg = loadFromYamlIfPresent();
   if (!fileCfg) {
     throw new Error(
@@ -99,16 +118,16 @@ export function loadConfig() {
 
   const serial = String(cfg?.envoy?.serial ?? "").trim();
   const baseUrl = String(cfg?.envoy?.base_url ?? "").trim().replace(/\/$/, "");
-  const username = String(cfg?.auth?.owner_email ?? "").trim();
-  const password = String(cfg?.auth?.owner_password ?? "");
+  const username = String(envOr("ENVOY_OWNER_EMAIL", cfg?.auth?.owner_email) ?? "").trim();
+  const password = String(envOr("ENVOY_OWNER_PASSWORD", cfg?.auth?.owner_password) ?? "");
 
   if (!serial) throw new Error("config: envoy.serial est requis");
   if (!baseUrl) throw new Error("config: envoy.base_url est requis");
-  if (!username) throw new Error("config: auth.owner_email est requis");
-  if (!password) throw new Error("config: auth.owner_password est requis");
+  if (!username) throw new Error("config: auth.owner_email (ou ENVOY_OWNER_EMAIL) est requis");
+  if (!password) throw new Error("config: auth.owner_password (ou ENVOY_OWNER_PASSWORD) est requis");
 
-  const mqttUser = String(cfg?.mqtt?.username ?? "");
-  const mqttPass = String(cfg?.mqtt?.password ?? "");
+  const mqttUser = String(envOr("MQTT_USERNAME", cfg?.mqtt?.username) ?? "");
+  const mqttPass = String(envOr("MQTT_PASSWORD", cfg?.mqtt?.password) ?? "");
 
   return {
     // ancien mapping interne, gardé pour minimiser les changements
