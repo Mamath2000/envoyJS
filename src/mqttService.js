@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import mqtt from "mqtt";
 
 import { DEFAULT_MAX_DAILY_WH } from "./config.js";
-import { sleep } from "./utils.js";
+import { describeError, sleep } from "./utils.js";
 import { publishHaAutodiscoveryDynamic } from "./ha/discovery.js";
 import { createLogger } from "./logger.js";
 import {
@@ -703,7 +703,7 @@ export class EnvoyMqttService {
 
         await this.publishFields(this.topicRaw, adjustedRawData, { retain: false, debug: false });
       } catch (err) {
-        this.log.warn("erreur lecture raw Envoy", { message: err?.message ?? String(err) });
+        this.log.warn("erreur lecture raw Envoy", describeError(err));
       }
 
       const elapsed = Date.now() - start;
@@ -742,7 +742,7 @@ export class EnvoyMqttService {
 
         this.recordPollSuccess();
       } catch (err) {
-        this.log.warn("erreur lecture full Envoy", { message: err?.message ?? String(err) });
+        this.log.warn("erreur lecture full Envoy", describeError(err));
         this.recordPollFailure(err);
       }
 
@@ -809,7 +809,7 @@ export class EnvoyMqttService {
   // uniquement sur demande explicite (jamais en continu): c'est un secret
   // sensible — n'importe qui avec accès au broker pourrait sinon interroger
   // l'Envoy en se faisant passer pour ce service tant que le token n'a pas
-  // expiré (12h).
+  // expiré (exp du JWT).
   async handleAccessTokenRequest() {
     const snapshot = this.api.getAuthSnapshot();
     const payload = snapshot

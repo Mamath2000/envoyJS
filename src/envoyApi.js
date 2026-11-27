@@ -1,5 +1,5 @@
 import { Agent, fetch } from "undici";
-import { isoNowSeconds } from "./utils.js";
+import { describeError, isoNowSeconds } from "./utils.js";
 import { createLogger } from "./logger.js";
 import { ENVOY_NET_EXPORT_WH_KEY, ENVOY_NET_IMPORT_WH_KEY } from "./envoyDerivedFields.js";
 
@@ -21,6 +21,13 @@ export class EnvoyApi {
   // par seconde en mode haute frequence (voir ensureAuthenticated).
   static AUTH_BACKOFF_BASE_MS = 30_000;
   static AUTH_BACKOFF_MAX_MS = 30 * 60_000;
+
+  // Echeance locale du token: `exp` du JWT Entrez moins une marge, pour renouveler
+  // tant que l'ancien token est encore accepte par l'Envoy (un echec de renouvellement
+  // n'interrompt alors pas les lectures, voir ensureAuthenticated). Si le JWT n'est
+  // pas decodable, repli sur une duree fixe conservatrice.
+  static TOKEN_REFRESH_MARGIN_MS = 60 * 60_000;
+  static TOKEN_FALLBACK_TTL_MS = 12 * 60 * 60_000;
 
   constructor(options) {
     this.username = options.username;
@@ -74,11 +81,20 @@ export class EnvoyApi {
   // des logins concurrents (course sur sessionId/authToken) en ne laissant qu'une
   // seule authentification en vol a la fois; les appelants suivants attendent la
   // meme promesse au lieu d'en démarrer une nouvelle.
+  //
+  // Expiration "douce": l'echeance locale (tokenExpiresAt) declenche un
+  // renouvellement, mais tant qu'un token existe et n'a pas ete rejete par
+  // l'Envoy (401 -> authToken efface dans makeRequest), un echec de
+  // renouvellement (cloud injoignable, backoff) ne bloque pas les lectures
+  // locales: on continue avec l'ancien token. Sans token, ou avec force=true,
+  // l'echec est propage.
   async ensureAuthenticated({ debug, force = false } = {}) {
     if (!force && this.isTokenValid) return;
+    const canUseStaleToken = !force && Boolean(this.authToken);
 
     const now = Date.now();
     if (now < this.authBackoffUntil) {
+      if (canUseStaleToken) return;
       throw new Error(
         `Authentification Enphase en pause (backoff) après ${this.authFailureCount} échec(s) consécutif(s), nouvelle tentative après ${new Date(this.authBackoffUntil).toISOString()}`,
       );
@@ -101,7 +117,8 @@ export class EnvoyApi {
             consecutiveFailures: this.authFailureCount,
             backoffMs,
             retryAfter: new Date(this.authBackoffUntil).toISOString(),
-            message: err?.message ?? String(err),
+            staleTokenInUse: Boolean(this.authToken),
+            ...describeError(err),
           });
           throw err;
         })
@@ -110,19 +127,67 @@ export class EnvoyApi {
         });
     }
 
-    await this.authenticatingPromise;
+    try {
+      await this.authenticatingPromise;
+    } catch (err) {
+      // authToken relu apres l'echec: un 401 concurrent a pu l'effacer entre-temps.
+      if (canUseStaleToken && this.authToken) return;
+      throw err;
+    }
   }
 
+  // Le nouveau token n'est installe (authToken/tokenExpiresAt) qu'apres
+  // validation par l'Envoy: un echec en cours de route laisse l'ancien token
+  // intact, utilisable en repli (voir ensureAuthenticated).
   async authenticate({ debug } = {}) {
     const start = Date.now();
     if (debug !== false) this.log.debug("auth: start", { serial: this.serialNumber });
-    await this.loginToEnlighten({ debug });
-    await this.getAuthToken({ debug });
-    const ok = await this.validateToken({ debug });
-    if (!ok) throw new Error("Token récupéré mais validation échouée");
-    this.tokenExpiresAt = Date.now() + 12 * 60 * 60 * 1000;
+    await this.runAuthStep("login_enlighten", () => this.loginToEnlighten({ debug }));
+    const token = await this.runAuthStep("token_entrez", () => this.getAuthToken({ debug }));
+    const ok = await this.runAuthStep("check_jwt_envoy", () => this.validateToken({ debug, token }));
+    if (!ok) throw Object.assign(new Error("Token récupéré mais validation échouée"), { step: "check_jwt_envoy" });
+    this.authToken = token;
+    this.tokenExpiresAt = EnvoyApi.computeTokenExpiresAt(token);
 
-    if (debug !== false) this.log.debug("auth: success", { durationMs: Date.now() - start });
+    if (debug !== false) {
+      this.log.debug("auth: success", {
+        durationMs: Date.now() - start,
+        tokenExpiresAt: new Date(this.tokenExpiresAt).toISOString(),
+      });
+    }
+  }
+
+  // Annote l'erreur avec l'etape d'auth en cause (login cloud, token cloud ou
+  // validation locale), sinon un "fetch failed" d'undici ne dit pas qui a echoue.
+  async runAuthStep(step, fn) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err && typeof err === "object" && !err.step) err.step = step;
+      throw err;
+    }
+  }
+
+  // Lit `exp` (secondes) dans le payload du JWT, sans verifier la signature
+  // (l'Envoy s'en charge via check_jwt). Retourne undefined si non decodable.
+  static decodeJwtExpMs(token) {
+    try {
+      const payloadPart = String(token).split(".")[1];
+      if (!payloadPart) return undefined;
+      const payload = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8"));
+      const exp = Number(payload?.exp);
+      return Number.isFinite(exp) && exp > 0 ? exp * 1000 : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  static computeTokenExpiresAt(token, now = Date.now()) {
+    const expMs = EnvoyApi.decodeJwtExpMs(token);
+    if (expMs === undefined) return now + EnvoyApi.TOKEN_FALLBACK_TTL_MS;
+    // Token tres court (ou deja expire): renouveler a mi-vie plutot que jamais.
+    const margin = Math.min(EnvoyApi.TOKEN_REFRESH_MARGIN_MS, Math.max(0, (expMs - now) / 2));
+    return expMs - margin;
   }
 
   async loginToEnlighten({ debug } = {}) {
@@ -203,13 +268,13 @@ export class EnvoyApi {
 
     const tokenText = (await res.text()).trim();
     if (!tokenText || tokenText.length <= 20) throw new Error("Token vide");
-    this.authToken = tokenText;
 
     if (debug !== false) this.log.debug("http: token Entrez ok", { durationMs: Date.now() - start, tokenLen: tokenText.length });
+    return tokenText;
   }
 
-  async validateToken({ debug } = {}) {
-    if (!this.authToken) return false;
+  async validateToken({ debug, token = this.authToken } = {}) {
+    if (!token) return false;
     const url = `${this.envoyHost}${ENVOY_AUTH_CHECK_ENDPOINT}`;
 
     const start = Date.now();
@@ -220,7 +285,7 @@ export class EnvoyApi {
     const res = await fetch(url, {
       method: "GET",
       headers: {
-        Authorization: `Bearer ${this.authToken}`,
+        Authorization: `Bearer ${token}`,
         "Content-Type": "application/json",
         "User-Agent": "Envoy2MQTT",
       },
@@ -245,8 +310,9 @@ export class EnvoyApi {
     await this.ensureAuthenticated({ debug });
 
     const url = `${this.envoyHost}${endpoint}`;
+    const usedToken = this.authToken;
     const headers = {
-      Authorization: `Bearer ${this.authToken}`,
+      Authorization: `Bearer ${usedToken}`,
       Accept: "application/json",
       "User-Agent": "Envoy2MQTT",
     };
@@ -265,7 +331,15 @@ export class EnvoyApi {
 
     if (res.status === 401) {
       if (debug !== false) this.log.debug("http: 401 -> re-auth + retry", { endpoint });
-      await this.ensureAuthenticated({ debug, force: true });
+      // Token rejete par l'Envoy: l'oublier pour qu'il ne serve plus de repli
+      // (sinon chaque cycle refrapperait l'Envoy avec un token mort pendant le
+      // backoff). Si une requete concurrente l'a deja renouvele, on reessaie
+      // directement avec le nouveau.
+      if (this.authToken === usedToken) {
+        this.authToken = undefined;
+        this.tokenExpiresAt = undefined;
+      }
+      await this.ensureAuthenticated({ debug });
       const ac2 = new AbortController();
       const t2 = setTimeout(() => ac2.abort(), this.timeoutMs);
       const retryRes = await fetch(url, {

@@ -55,7 +55,9 @@ Sequence:
 
 Points importants:
 
-- token considere valide pendant 12h
+- echeance locale du token = `exp` du JWT Entrez moins `EnvoyApi.TOKEN_REFRESH_MARGIN_MS` (1h, ou mi-vie si le token est plus court); repli sur 12h (`TOKEN_FALLBACK_TTL_MS`) si le JWT n'est pas decodable
+- expiration "douce": a l'echeance, `ensureAuthenticated()` tente un renouvellement, mais si celui-ci echoue (cloud injoignable, backoff) et qu'un token existe, les lectures continuent avec l'ancien token. Le nouveau token n'est installe qu'apres validation `check_jwt` (un echec en cours de route laisse l'ancien intact). Un 401 de l'Envoy efface le token rejete: il ne sert plus de repli et l'erreur de backoff est alors propagee
+- les erreurs d'auth sont annotees avec l'etape en cause (`step`: `login_enlighten`, `token_entrez`, `check_jwt_envoy`) et la cause reseau undici (`causeCode`/`cause`, ex. `ENOTFOUND`, `UND_ERR_CONNECT_TIMEOUT`) au lieu du seul `fetch failed` (`describeError()`, src/utils.js) — idem pour les warnings `erreur lecture raw/full Envoy`
 - timeout cloud: max(8000ms, timeout local)
 - timeout local Envoy: config http.timeout_ms
 - option insecure TLS possible (certificat auto-signe)
@@ -683,7 +685,8 @@ Repackagent des champs deja documentes ci-dessus, sans nouveau calcul — voir `
 - Index du capteur general en baisse (glitch, redemarrage): lecture ignoree (garde-fou monotone, 6.3).
 - Champ index `null`: invalide, jamais lu comme `0`.
 - Si erreur endpoint: la boucle continue, warning logge.
-- Si token expire/401: reauth + retry automatique.
+- Si token expire: renouvellement, repli sur l ancien token si le cloud est injoignable.
+- Si 401: token oublie, reauth + retry automatique.
 
 ## 11. Checklist d integration Docusaurus
 

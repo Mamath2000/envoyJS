@@ -30,3 +30,17 @@ export function isoNowSeconds() {
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+
+// Resume loggable d'une erreur. undici rend "fetch failed" pour toute erreur
+// reseau: la vraie raison (ENOTFOUND, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...)
+// est dans err.cause. `step` est pose par EnvoyApi.runAuthStep.
+export function describeError(err) {
+  const out = { message: err?.message ?? String(err) };
+  if (err?.step) out.step = err.step;
+  const cause = err?.cause;
+  if (cause) {
+    if (cause.code) out.causeCode = cause.code;
+    if (cause.message && cause.message !== out.message) out.cause = cause.message;
+  }
+  return out;
+}
